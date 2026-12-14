@@ -621,6 +621,8 @@ The iOS Zink build reads the compiler’s target byte order when the generated
 lexer enables strict POSIX headers.
 KosmicKrisp builds from Mesa 26.3.1 so its patch stack matches its source.
 Mesa D3D12 retains its 26.2.4 source.
+The app build compiles and verifies Madeira’s OpenAL Soft 1.24.3 overlay
+for ARM64EC and i386, and includes its notices and corresponding source.
 
 Iridium adapts the Nightly Wine and FEX thread lifecycle and shared JIT pool
 paths. The DXMT adapter tracks owned Metal objects, keeps listener cleanup, and

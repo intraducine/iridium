@@ -14,6 +14,7 @@ import ppsspp_atlas_resources as atlas
 import madeira_app
 import madeira_archive
 import madeira_components
+import madeira_openal
 
 ROOT = Path(__file__).resolve().parents[1]
 FREETYPE_PIN = engine_pins.get('madeira')['buildDependencies']['freetype']
@@ -54,6 +55,7 @@ def binary_component(name):
                 'gl/libOSMesa.dylib': 'Mesa Zink', 'gl/libvulkan_kosmickrisp.dylib': 'Mesa KosmicKrisp',
                 'compat/love/lua51.dll': 'LuaJIT', 'x86_64-opengl/dxil.dll': 'Microsoft DirectX Shader Compiler'}
     if name in graphics: return graphics[name]
+    if name in madeira_openal.FILES and p.suffix == '.dll': return 'OpenAL Soft'
     if p.parent.as_posix() == 'x86_64-opengl' and p.suffix == '.dll': return 'Mesa D3D12 OpenGL'
     if p.parent.as_posix() == 'vulkan/arm64ec-windows':
         if p.name.startswith('dxvk-'): return 'DXVK'
@@ -177,6 +179,11 @@ def collect_graphics_sources(stage, revisions):
             subprocess.run(['bash', str(repo / 'fetchDependencies'), '--none'], cwd=repo, check=True)
         snapshot(repo, stage / repo.relative_to(ROOT), revisions, source_root=stage)
         git_sources.append({'path': repo.relative_to(ROOT).as_posix(), 'url': url})
+    if madeira_archive.required(build.UPSTREAM):
+        openal = madeira_openal.source_path(build.UPSTREAM)
+        checkout(openal, madeira_openal.URL, madeira_openal.REVISION)
+        snapshot(openal, stage / openal.relative_to(ROOT), revisions, source_root=stage)
+        git_sources.append({'path': openal.relative_to(ROOT).as_posix(), 'url': madeira_openal.URL})
     # fetchDependencies pins MoltenVK's sibling source trees and its versions file.
     external = repos[0] / 'External'
     for repo in sorted(external.iterdir()):
