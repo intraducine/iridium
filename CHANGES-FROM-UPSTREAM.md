@@ -611,6 +611,8 @@ The matching public source ZIP supplies FEX, Wine, DXMT and Madeira Dock.
 The Mac build uses the recipes from that same Git revision. The ZIP contains
 the applied FEX and Dock patches and records the component revisions.
 Native compilation and source collection use the same FreeType 2.15.0 pin.
+The GnuTLS symbol generator writes to the build directory so it preserves
+the tracked table and the native source audit.
 
 Iridium adapts the Nightly Wine and FEX thread lifecycle and shared JIT pool
 paths. The DXMT adapter tracks owned Metal objects, keeps listener cleanup, and

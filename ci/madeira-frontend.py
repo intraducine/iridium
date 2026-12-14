@@ -184,6 +184,23 @@ def stage_crypto_libraries():
     return archives
 
 
+def stage_gnutls_symbol_generator(generated):
+    # The original generator writes onto a tracked source file. Keep the
+    # generated table under the build directory and compile that copy.
+    folder = UPSTREAM / 'build/crypto-unix'
+    script = (folder / 'gen_gnutls_symtab.sh').read_text()
+    replacements = {
+        'BUILD_DIR="$(cd "$(dirname "$0")" && pwd)"': 'BUILD_DIR=' + shlex.quote(str(folder)),
+        'OUT="$BUILD_DIR/gnutls_symtab_ios.c"': 'OUT=' + shlex.quote(str(generated)),
+    }
+    for old, new in replacements.items():
+        if script.count(old) != 1: raise ValueError('Madeira GnuTLS symbol generator changed: ' + old)
+        script = script.replace(old, new)
+    recipe = generated.with_name('gen_gnutls_symtab.sh')
+    recipe.write_text(script)
+    return recipe
+
+
 def run_checked_recipe(name, env=None):
     """Keep upstream retries, but never install outputs after failed compilation."""
     text = (UPSTREAM / 'build' / name / 'build.sh').read_text()
@@ -228,6 +245,14 @@ def run_checked_recipe(name, env=None):
         patches.append(('compile_one "$BUILD_DIR/virtual_ios.c" "virtual"',
                         'compile_one ' + shlex.quote(str(generated)) + ' "virtual" -I"$BUILD_DIR"'))
         if madeira_archive.required(UPSTREAM):
+            symbols = OUTPUT / 'embedding/gnutls_symtab_ios.c'
+            generator = stage_gnutls_symbol_generator(symbols)
+            patches.extend([
+                ('"$CRYPTO_DIR/gen_gnutls_symtab.sh" > /dev/null',
+                 'bash ' + shlex.quote(str(generator)) + ' > /dev/null'),
+                ('compile_one "$CRYPTO_DIR/gnutls_symtab_ios.c" "gnutls_symtab_ios"',
+                 'compile_one ' + shlex.quote(str(symbols)) + ' "gnutls_symtab_ios"'),
+            ])
             # The archive already contains the OpenGL patch. Check it from the
             # Wine tree itself so Git cannot use Madeira's outer worktree.
             head = '    if git -C "$WINE_SRC" apply --reverse --check "$OPENGL_PATCH"'
@@ -477,7 +502,7 @@ def native_source_inventory():
     return {'schema': 1, 'files': files, 'revisions': revisions}
 
 
-def native_source_identity():
+def native_source_identity(source_entries=None):
     inventory = native_source_inventory()
     patches = {str(UPSTREAM.relative_to(ROOT) / component / name): payload for component in ('FEX', 'dxmt', 'madeira-dock')
                for name, payload in madeira_managed_patches.expected(UPSTREAM, component).items()} if (ROOT / '.git').exists() else {}
@@ -506,10 +531,12 @@ def native_source_identity():
             raise ValueError('Missing native source file: ' + name)
         if mode not in ('100644', '100755', '120000'): raise ValueError('Invalid native source mode: ' + name)
         digest.update(json.dumps([name, observed_mode, value]).encode() + b'\n')
+        if source_entries is not None:
+            source_entries[name] = (observed_mode, value)
     return {'revisions': inventory['revisions'], 'trackedFiles': len(inventory['files']), 'sha256': digest.hexdigest()}
 
 
-def native_inputs():
+def native_inputs(source_entries=None):
     tools = compiler_tools()
     bison = tools['bison --version']
     words = bison['version'].splitlines()[0].split() if bison['version'] else []
@@ -522,13 +549,14 @@ def native_inputs():
                 ('build_native', build_native), ('bootstrap', bootstrap), ('toolchains', toolchains),
                 ('prepare_freetype', prepare_freetype), ('verify_pin', verify_pin),
                 ('native_source_inventory', native_source_inventory), ('native_source_identity', native_source_identity),
-                ('run_checked_recipe', run_checked_recipe), ('stage_crypto_libraries', stage_crypto_libraries))},
+                ('run_checked_recipe', run_checked_recipe), ('stage_crypto_libraries', stage_crypto_libraries),
+                ('stage_gnutls_symbol_generator', stage_gnutls_symbol_generator))},
             'files': {name: file_digest(ROOT / name) for name in (
                 'ci/madeira_archive.py', 'ci/madeira_managed_patches.py', 'ci/madeira_components.py', 'ci/runtime-inputs.json', 'ci/local_build_tools.py', 'ci/fetch-runtime-inputs.py', 'ci/engine_pins.py', 'ci/madeira_audio_volume.py', 'ci/madeira_threads.py',
                 'iridium/apps/ios/RuntimeBridge/IRAudioVolume.c', 'iridium/apps/ios/RuntimeBridge/IRAudioVolume.h',
                 'iridium/apps/ios/RuntimeBridge/IRWindowsThreads.c', 'iridium/apps/ios/RuntimeBridge/IRWindowsThreads.h',
                 'iridium/apps/ios/RuntimeBridge/IRWindowsMetal.h', 'iridium/apps/ios/RuntimeBridge/IRWindowsJITPool.h', 'iridium/apps/ios/RuntimeBridge/IRWindowsMetalEvents.h')},
-            'cryptoLibraries': list(CRYPTO_LIBRARIES), 'tools': tools, 'upstreamSources': native_source_identity()}
+            'cryptoLibraries': list(CRYPTO_LIBRARIES), 'tools': tools, 'upstreamSources': native_source_identity(source_entries)}
 
 
 def native_key(inputs):
@@ -658,7 +686,8 @@ def validate_incremental_native(inputs, upstream=UPSTREAM):
 
 def native(reuse_only=False, incremental=False):
     verify_pin()
-    inputs = native_inputs()
+    source_before = {}
+    inputs = native_inputs(source_before)
     try:
         validate_native_reuse(inputs=inputs)
         return
@@ -689,8 +718,17 @@ def native(reuse_only=False, incremental=False):
         'arm64ec-windows/dockhost.exe', 'arm64ec-windows/dock-notices.txt',
         'arm64ec-windows/xtajit64.dll',
         'legal/LICENSES-rppairing-crates.txt')]
-    if native_inputs() != inputs:
-        raise ValueError('Native inputs changed during compilation; completion record not written')
+    source_after = {}
+    observed = native_inputs(source_after)
+    if observed != inputs:
+        groups = [name for name in sorted(inputs.keys() | observed.keys()) if inputs.get(name) != observed.get(name)]
+        changed = [name for name in sorted(source_before.keys() | source_after.keys())
+                   if source_before.get(name) != source_after.get(name)]
+        details = ', '.join(groups)
+        if changed:
+            details += '; changed files: ' + ', '.join(changed[:16])
+            if len(changed) > 16: details += f' and {len(changed) - 16} others'
+        raise ValueError('Native inputs changed during compilation; completion record not written: ' + details)
     saved = dict(schema=2, state='complete', key=native_key(inputs), inputs=inputs, completed=time.time(),
                  outputs={str(path.relative_to(UPSTREAM)): file_digest(path) for path in outputs})
     issues = native_record_issues(saved, inputs, UPSTREAM)

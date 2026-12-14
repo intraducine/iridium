@@ -21,6 +21,26 @@ def executable(path, body):
 
 
 class CheckedBuildTests(unittest.TestCase):
+    def test_generator_preserves_the_tracked_gnutls_symbol_table(self):
+        with tempfile.TemporaryDirectory(prefix='iridium-gnutls-table-test-') as folder:
+            upstream = Path(folder) / 'Madeira'
+            source = upstream / 'build/crypto-unix'
+            source.mkdir(parents=True)
+            tracked = source / 'gnutls_symtab_ios.c'
+            tracked.write_text('tracked source')
+            (source / 'gen_gnutls_symtab.sh').write_text(
+                'BUILD_DIR="$(cd "$(dirname "$0")" && pwd)"\n'
+                'OUT="$BUILD_DIR/gnutls_symtab_ios.c"\n'
+                'cat "$BUILD_DIR/input" > "$OUT"\n')
+            (source / 'input').write_text('generated source')
+            generated = Path(folder) / 'embedding/gnutls_symtab_ios.c'
+            generated.parent.mkdir()
+            with patch.object(build, 'UPSTREAM', upstream):
+                recipe = build.stage_gnutls_symbol_generator(generated)
+            subprocess.run(['bash', str(recipe)], check=True)
+            self.assertEqual(generated.read_text(), 'generated source')
+            self.assertEqual(tracked.read_text(), 'tracked source')
+
     def test_repeated_win32u_builds_merge_only_one_copy_of_freetype(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
