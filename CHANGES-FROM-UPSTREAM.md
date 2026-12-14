@@ -610,6 +610,7 @@ The review build uses Madeira revision `9a05b631580f709cce57e03f6bfd3e784e5a1f9d
 The matching public source ZIP supplies FEX, Wine, DXMT and Madeira Dock.
 The Mac build uses the recipes from that same Git revision. The ZIP contains
 the applied FEX and Dock patches and records the component revisions.
+Native compilation and source collection use the same FreeType 2.15.0 pin.
 
 Iridium adapts the Nightly Wine and FEX thread lifecycle and shared JIT pool
 paths. The DXMT adapter tracks owned Metal objects, keeps listener cleanup, and

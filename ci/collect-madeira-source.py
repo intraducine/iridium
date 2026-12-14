@@ -14,7 +14,8 @@ import ppsspp_atlas_resources as atlas
 import madeira_app
 
 ROOT = Path(__file__).resolve().parents[1]
-FREETYPE_REVISION = engine_pins.get('madeira')['buildDependencies']['freetype']['revision']
+FREETYPE_PIN = engine_pins.get('madeira')['buildDependencies']['freetype']
+FREETYPE_REVISION = FREETYPE_PIN['revision']
 
 
 def load(name, filename):
@@ -131,7 +132,7 @@ def snapshot_freetype(destination, revisions, *, source_root=None):
     repo = build.UPSTREAM / 'research/freetype'
     # Restored native archives skip the compiler step that normally clones this source.
     if not repo.exists():
-        subprocess.run(['git', 'clone', '--depth', '1', '--branch', 'VER-2-13-3',
+        subprocess.run(['git', 'clone', '--depth', '1', '--branch', FREETYPE_PIN['tag'],
                         'https://github.com/freetype/freetype.git', str(repo)], check=True)
     revision = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
     if revision != FREETYPE_REVISION: raise ValueError('Unexpected FreeType revision')

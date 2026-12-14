@@ -17,7 +17,8 @@
     "staging": "ci/madeira-frontend.py",
     "buildDependencies": {
       "freetype": {
-        "revision": "42608f77f20749dd6ddc9e0536788eaad70ea4b5"
+        "tag": "VER-2-15-0",
+        "revision": "37515cf56ba3349656049edbed89ffc6f6466f2d"
       }
     },
     "version": "0.2.181",

@@ -25,7 +25,8 @@ UPSTREAM = ROOT / 'vendor/Madeira'
 RUNTIME_BRIDGE = ROOT / 'iridium/apps/ios/RuntimeBridge'
 OUTPUT = ROOT / '.build/madeira-frontend'
 REVISION = engine_pins.get('madeira')['revision']
-FREETYPE_REVISION = engine_pins.get('madeira')['buildDependencies']['freetype']['revision']
+FREETYPE_PIN = engine_pins.get('madeira')['buildDependencies']['freetype']
+FREETYPE_REVISION = FREETYPE_PIN['revision']
 CRYPTO_LIBRARIES = ('gnutls', 'hogweed', 'nettle', 'gmp')
 def verify_pin():
     if not (ROOT / '.git').exists():
@@ -166,7 +167,7 @@ def prepare_freetype():
     """Prepare the pinned source before fingerprinting or restoring native outputs."""
     source = UPSTREAM / 'research/freetype'
     if not source.exists():
-        subprocess.run(['git', 'clone', '--depth', '1', '--branch', 'VER-2-13-3',
+        subprocess.run(['git', 'clone', '--depth', '1', '--branch', FREETYPE_PIN['tag'],
                         'https://github.com/freetype/freetype.git', str(source)], check=True)
     if (source / '.git').exists():
         revision = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
@@ -334,7 +335,8 @@ def build_native():
     run('rustup', 'target', 'add', 'aarch64-apple-ios')
     run('bash', 'build/rppairing-ios/build.sh')
     run('bash', 'build/ffmpeg/build.sh')
-    run('bash', 'build/freetype-ios/build.sh')
+    subprocess.run(['bash', 'build/freetype-ios/build.sh'], cwd=UPSTREAM, check=True,
+                   env=dict(os.environ, FREETYPE_TAG=FREETYPE_PIN['tag']))
     run('cmake', '-S', 'FEX', '-B', 'FEX/build-ios', '-DCMAKE_SYSTEM_NAME=iOS',
         '-DCMAKE_SYSTEM_PROCESSOR=arm64', '-DCMAKE_OSX_ARCHITECTURES=arm64',
         '-DCMAKE_OSX_SYSROOT=iphoneos', '-DCMAKE_OSX_DEPLOYMENT_TARGET=18.0',

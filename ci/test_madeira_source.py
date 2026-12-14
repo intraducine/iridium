@@ -218,6 +218,20 @@ class MadeiraSourceTests(unittest.TestCase):
             self.assertEqual(revisions, {})
             self.assertFalse(destination.exists())
 
+    def test_native_build_prepares_and_validates_madeira_freetype_pin(self):
+        with tempfile.TemporaryDirectory() as folder:
+            upstream = Path(folder) / 'vendor/Madeira'
+            repo = upstream / 'research/freetype'
+            with patch.object(source.build, 'UPSTREAM', upstream), \
+                 patch.object(source.build.subprocess, 'run') as clone, \
+                 patch.object(source.build.subprocess, 'check_output', return_value='0' * 40):
+                clone.side_effect = lambda *args, **kwargs: (repo / '.git').mkdir(parents=True)
+                with self.assertRaisesRegex(ValueError, 'Unexpected FreeType revision'):
+                    source.build.prepare_freetype()
+                clone.assert_called_once_with(
+                    ['git', 'clone', '--depth', '1', '--branch', 'VER-2-15-0',
+                     'https://github.com/freetype/freetype.git', str(repo)], check=True)
+
     def test_cached_native_build_fetches_missing_source_and_preserves_audit_checks(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -239,7 +253,7 @@ class MadeiraSourceTests(unittest.TestCase):
             run = subprocess.run
             def clone(command, **kwargs):
                 if command[:2] != ['git', 'clone']: return run(command, **kwargs)
-                self.assertEqual(command, ['git', 'clone', '--depth', '1', '--branch', 'VER-2-13-3',
+                self.assertEqual(command, ['git', 'clone', '--depth', '1', '--branch', 'VER-2-15-0',
                     'https://github.com/freetype/freetype.git', str(freetype)])
                 return run(['git', 'clone', '--quiet', '--no-hardlinks', str(producer), str(freetype)], **kwargs)
             with patch.object(source, 'ROOT', root), patch.object(source.build, 'UPSTREAM', upstream), \
