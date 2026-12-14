@@ -40,7 +40,15 @@ class RuntimeComponentTests(unittest.TestCase):
                 "CUSTOM = {'faultrep.dll', 'madeira_d3d12.dll',}\n"
                 'assert ROOT == Path(' + repr(str(upstream)) + ')\n'
                 'assert "madeira_d3d12.dll.source" in CUSTOM\n'
-                'assert "another.dll.source" not in CUSTOM\n')
+                'assert "another.dll.source" not in CUSTOM\n'
+                'def select(arch, entries):\n'
+                '    result = []\n'
+                '    for dest in entries:\n'
+                '        name = dest.name.lower()\n'
+                '        result.append(name)\n'
+                '    return result\n'
+                'assert select("arm64ec", [Path("crtdll.dll"), Path("kernelbase.dll")]) == ["kernelbase.dll"]\n'
+                'assert select("i386", [Path("crtdll.dll")]) == ["crtdll.dll"]\n')
             before = driver.read_bytes()
             subprocess.run(['bash', '-e', str(components.stage_nightly_windows_recipes(upstream, stage))], check=True)
             self.assertEqual(driver.read_bytes(), before)

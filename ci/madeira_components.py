@@ -16,6 +16,16 @@ import madeira_archive
 
 EXTRA = ('windows', 'moltenvk', 'zink', 'mesa-d3d12', 'vulkan-pe', 'kosmickrisp')
 
+# Wine 11.22 builds these modules for i386 only. The pinned Madeira farm
+# supplies x64 builds for its ARM64EC runtime.
+NIGHTLY_ARM64EC_X64_DLLS = (
+    'crtdll.dll', 'd3d8.dll', 'd3dim.dll', 'd3dim700.dll', 'dmband.dll',
+    'dmcompos.dll', 'dmime.dll', 'dmscript.dll', 'dmstyle.dll', 'dplay.dll',
+    'dplayx.dll', 'dpwsockx.dll', 'msvcp70.dll', 'msvcp71.dll', 'msvcr70.dll',
+    'msvcr71.dll', 'msvcrt20.dll', 'msvcrt40.dll', 'olepro32.dll',
+)
+
+
 
 def strip_pe_symbols(data, objcopy):
     if len(data) < 64 or data[:2] != b'MZ':
@@ -92,6 +102,8 @@ def contract(upstream):
     spec.loader.exec_module(module)
     if 'windows' in module.CONTRACT:
         module.CONTRACT['windows']['inputs'].append('build/gog-galaxy-service/**')
+        if madeira_archive.required(upstream):
+            module.CONTRACT['windows']['prebuilt'].extend('arm64ec-windows/' + name for name in NIGHTLY_ARM64EC_X64_DLLS)
         upstream_key = module.input_key
 
         def input_key(name, sdk):
@@ -214,12 +226,16 @@ def stage_nightly_windows_recipes(upstream, destination):
     source = driver.read_text()
     driver_root = 'ROOT = Path(__file__).resolve().parents[2]'
     custom = "CUSTOM = {'faultrep.dll', 'madeira_d3d12.dll',"
-    if source.count(driver_root) != 1 or source.count(custom) != 1:
+    owner = "        name = dest.name.lower()"
+    if source.count(driver_root) != 1 or source.count(custom) != 1 or source.count(owner) != 1:
         raise ValueError('Madeira Windows PE target inventory changed')
     source = source.replace(driver_root, 'ROOT = Path(' + repr(str(upstream)) + ')')
     # This tracked file records how the D3D12 DLL was built. Keep it in
     # the source and component receipt, and leave it out of Wine targets.
     source = source.replace(custom, custom + " 'madeira_d3d12.dll.source',")
+    source = source.replace(owner, owner + '\n'
+                            f"        if arch == 'arm64ec' and name in {NIGHTLY_ARM64EC_X64_DLLS!r}:\n"
+                            '            continue')
     targets = destination / 'windows-targets.py'
     targets.write_text(source)
     driver_call = 'python3 "$R/build/windows-runtime/targets.py"'
@@ -229,6 +245,21 @@ def stage_nightly_windows_recipes(upstream, destination):
     recipe = destination / 'windows-runtime.sh'
     recipe.write_text(text)
     return recipe
+
+
+def verify_nightly_x64_dlls(upstream):
+    for name in NIGHTLY_ARM64EC_X64_DLLS:
+        relative = 'app/Madeira/arm64ec-windows/' + name
+        path = upstream / relative
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('Missing pinned Madeira x64 DLL: ' + name)
+        expected = subprocess.check_output(
+            ['git', '-C', str(upstream), 'rev-parse', madeira_archive.SOURCE['revision'] + ':' + relative],
+            text=True).strip()
+        observed = subprocess.check_output(
+            ['git', '-C', str(upstream), 'hash-object', '--no-filters', str(path)], text=True).strip()
+        if observed != expected:
+            raise ValueError('Pinned Madeira x64 DLL bytes changed: ' + name)
 
 
 def build_recipe(upstream, name, env):
@@ -260,6 +291,7 @@ def build_recipe(upstream, name, env):
     # Installers may read stdin; keep it separate from the remaining shell program.
     with tempfile.TemporaryDirectory(prefix='iridium-madeira-recipe-') as folder:
         if name == 'windows' and madeira_archive.required(upstream):
+            verify_nightly_x64_dlls(upstream)
             entry = 'bash "$ROOT/build/windows-runtime/build.sh"'
             if script.count(entry) != 1: raise ValueError('Madeira runtime build entry changed')
             recipe = stage_nightly_windows_recipes(upstream, Path(folder))

@@ -613,7 +613,8 @@ the applied FEX and Dock patches and records the component revisions.
 Native compilation and source collection use the same FreeType 2.15.0 pin.
 The GnuTLS symbol generator writes to the build directory so it preserves
 the tracked table and the native source audit. The Windows target selector
-keeps the D3D12 source note as metadata.
+keeps the D3D12 source note as metadata. It uses Madeira’s pinned x64 copies
+for DLLs Wine 11.22 restricts to i386, and checks their original bytes.
 
 Iridium adapts the Nightly Wine and FEX thread lifecycle and shared JIT pool
 paths. The DXMT adapter tracks owned Metal objects, keeps listener cleanup, and
