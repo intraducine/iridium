@@ -59,7 +59,7 @@ def source_fixture():
         freetype = upstream / 'research/freetype'; freetype.mkdir(parents=True)
         freetype_revision = commit(freetype, ['freetype.c'])
         (root / 'ci').mkdir()
-        for name in ('madeira_components.py', 'madeira_managed_patches.py', 'runtime-inputs.json', 'local_build_tools.py', 'fetch-runtime-inputs.py', 'engine_pins.py'):
+        for name in ('madeira_archive.py', 'madeira_components.py', 'madeira_managed_patches.py', 'runtime-inputs.json', 'local_build_tools.py', 'fetch-runtime-inputs.py', 'engine_pins.py'):
             (root / 'ci' / name).write_bytes((build.ROOT / 'ci' / name).read_bytes())
         for name in ('ci/madeira_audio_volume.py', 'ci/madeira_threads.py',
                      'iridium/apps/ios/RuntimeBridge/IRAudioVolume.c', 'iridium/apps/ios/RuntimeBridge/IRAudioVolume.h',

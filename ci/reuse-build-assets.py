@@ -34,14 +34,14 @@ NATIVE_INPUTS = MEDIA_INPUTS + (
     'iridium/apps/ios/project.yml', 'iridium/apps/ios/madeira.yml', '.gitmodules')
 
 COMPONENT_INPUTS = {
-    'madeira-native': ('vendor/Madeira', 'ci/madeira-frontend.py', 'ci/madeira_managed_patches.py', 'ci/madeira_components.py', 'ci/runtime-inputs.json',
+    'madeira-native': ('vendor/Madeira', 'ci/madeira-frontend.py', 'ci/madeira_archive.py', 'ci/madeira_managed_patches.py', 'ci/madeira_components.py', 'ci/runtime-inputs.json',
                        'ci/local_build_tools.py', 'ci/fetch-runtime-inputs.py', 'ci/madeira_audio_volume.py',
                        'ci/madeira_threads.py', 'iridium/apps/ios/RuntimeBridge/IRWindowsThreads.c',
                        'iridium/apps/ios/RuntimeBridge/IRWindowsThreads.h',
                        'iridium/apps/ios/RuntimeBridge/IRWindowsMetal.h', 'iridium/apps/ios/RuntimeBridge/IRWindowsJITPool.h', 'iridium/apps/ios/RuntimeBridge/IRWindowsMetalEvents.h',
                        'iridium/apps/ios/RuntimeBridge/IRAudioVolume.c',
                        'iridium/apps/ios/RuntimeBridge/IRAudioVolume.h'),
-    'madeira-windows': ('vendor/Madeira', 'ci/madeira-frontend.py', 'ci/madeira_managed_patches.py', 'ci/madeira_components.py', 'ci/runtime-inputs.json',
+    'madeira-windows': ('vendor/Madeira', 'ci/madeira-frontend.py', 'ci/madeira_archive.py', 'ci/madeira_managed_patches.py', 'ci/madeira_components.py', 'ci/runtime-inputs.json',
                         'ci/local_build_tools.py', 'ci/fetch-runtime-inputs.py',
                         'ci/build-madeira-windows.py', 'ci/free-build-space.py'),
     # App UI, docs, and tools are not inputs to the native compiler recipes.

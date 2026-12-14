@@ -603,3 +603,15 @@ uses the Atlas Switch catalog for exact-name matching when no ID is available.
 Only artwork metadata and images are fetched.
 Review builds carry MeloNX's upstream notices. See [Licensing](LICENSING.md)
 for the source and notice requirements for distribution.
+
+## Madeira Nightly 0.2.181 review
+
+The review build uses Madeira revision `9a05b631580f709cce57e03f6bfd3e784e5a1f9d`.
+The matching public source ZIP supplies FEX, Wine, DXMT and Madeira Dock.
+The Mac build uses the recipes from that same Git revision. The ZIP contains
+the applied FEX and Dock patches and records the component revisions.
+
+Iridium adapts the Nightly Wine and FEX thread lifecycle and shared JIT pool
+paths. The DXMT adapter tracks owned Metal objects, keeps listener cleanup, and
+clears invalid float lanes in vertex outputs. The cursor ABI now includes the
+upstream reader field. This integration uses the manual unsigned review build.

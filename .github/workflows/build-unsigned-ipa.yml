@@ -46,7 +46,13 @@ jobs:
       - name: Verify requested commit before building
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
-        run: python3 ci/dispatch-build.py --check
+          RELEASE_BUILD: ${{ inputs.release_build || inputs.nightly }}
+        run: |
+          python3 ci/dispatch-build.py --check
+          if [ "$RELEASE_BUILD" = true ]; then
+            echo "This Madeira Nightly integration is available as an unsigned review IPA."
+            exit 1
+          fi
       - name: Verify Nightly branch
         if: inputs.nightly
         run: test "$GITHUB_REF" = refs/heads/main
@@ -97,9 +103,7 @@ jobs:
         run: |
           git submodule update --init --depth 1 vendor/Madeira vendor/SameBoy vendor/PPSSPP
           python3 ci/build-ppsspp-native.py --initialize
-          git -C vendor/Madeira submodule update --init --depth 1 FEX wine dxmt madeira-dock
-          git -C vendor/Madeira/FEX submodule update --init --depth 1 External/fmt External/range-v3 External/rpmalloc External/unordered_dense External/vixl External/xxhash Source/Common/cpp-optparse
-          git -C vendor/Madeira/dxmt submodule update --init --recursive --depth 1
+          python3 ci/madeira_archive.py
           git submodule update --init --depth 1 vendor/Azahar
           git submodule update --init --recursive --depth 1 vendor/Dolphin vendor/Play vendor/Flycast
       - name: Check source privacy and standards
@@ -108,6 +112,7 @@ jobs:
         run: |
           python3 check-public-source.py
           python3 ci/check-standards.py
+          python3 ci/check-engine-upgrade.py
           command -v zstd || HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
           python3 ci/host_tests.py --reuse
       - name: Prepare Apple Silicon build tools

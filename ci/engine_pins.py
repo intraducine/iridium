@@ -45,7 +45,7 @@ def get(name, data=None):
 def selected(stage, data=None):
     entry = get(STAGES[stage], data)
     return {key: entry[key] for key in ('path', 'upstream', 'revision', 'releaseTag',
-            'version', 'dependencies', 'buildDependencies', 'artifacts') if key in entry}
+            'version', 'dependencies', 'buildDependencies', 'artifacts', 'sourceArchive') if key in entry}
 
 
 def verify(root=ROOT):

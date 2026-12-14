@@ -18,6 +18,7 @@ import madeira_audio_volume
 import madeira_threads
 import madeira_managed_patches
 import madeira_components
+import madeira_archive
 
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = ROOT / 'vendor/Madeira'
@@ -39,6 +40,8 @@ def verify_pin():
     actual = subprocess.check_output(['git', '-C', str(UPSTREAM), 'rev-parse', 'HEAD'], text=True).strip()
     if actual != REVISION:
         raise ValueError(f'Expected Madeira {REVISION}; found {actual}. Review the overlay before updating.')
+    if madeira_archive.required(UPSTREAM):
+        madeira_archive.verify_sources(UPSTREAM)
     repos = [UPSTREAM]
     for line in subprocess.check_output(['git', '-C', str(UPSTREAM), 'submodule', 'status', '--recursive'], text=True).splitlines():
         if line.startswith('-'): continue  # Large test-only submodules stay uninitialized.
@@ -223,6 +226,17 @@ def run_checked_recipe(name, env=None):
         generated.write_text(madeira_threads.apply_virtual((UPSTREAM / 'build/ntdll-unix/virtual_ios.c').read_text(), RUNTIME_BRIDGE / 'IRWindowsJITPool.h'))
         patches.append(('compile_one "$BUILD_DIR/virtual_ios.c" "virtual"',
                         'compile_one ' + shlex.quote(str(generated)) + ' "virtual" -I"$BUILD_DIR"'))
+        if madeira_archive.required(UPSTREAM):
+            # The archive already contains the OpenGL patch. Check it from the
+            # Wine tree itself so Git cannot use Madeira's outer worktree.
+            head = '    if git -C "$WINE_SRC" apply --reverse --check "$OPENGL_PATCH"'
+            tail = "    grep -q 'ios_wow_host_ptr( teb32 )'"
+            if text.count(head) != 1 or text.count(tail) != 1:
+                raise ValueError('Madeira OpenGL patch check changed')
+            start = text.index(head)
+            patches.append((text[start:text.index(tail, start)],
+                '    GIT_CEILING_DIRECTORIES="$REPO_ROOT" git -C "$WINE_SRC" apply --reverse --check "$OPENGL_PATCH" || exit 1\n'))
+
     elif name == 'wineserver':
         generated = OUTPUT / 'embedding/mach_ios.c'
         generated.parent.mkdir(parents=True, exist_ok=True)
@@ -260,6 +274,8 @@ def run_checked_recipe(name, env=None):
             if original != patched: source.write_text(patched)
         patches = [('R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"',
                     'R=' + shlex.quote(str(UPSTREAM)))]
+        if madeira_archive.required(UPSTREAM):
+            patches.append(('bash "$R/build/fex-patches/apply.sh"', ': # Applied in the pinned Nightly archive'))
     elif name == 'wine-i386':
         patches = [
             ('R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"', 'R=' + shlex.quote(str(UPSTREAM))),
@@ -307,7 +323,8 @@ def bootstrap():
 def build_native():
     """Build the upstream archives, including the absent cold-build server base."""
     verify_pin()
-    subprocess.run(['bash', str(UPSTREAM / 'build/fex-patches/apply.sh')], check=True)
+    if not madeira_archive.required(UPSTREAM):
+        subprocess.run(['bash', str(UPSTREAM / 'build/fex-patches/apply.sh')], check=True)
     subprocess.run(['bash', str(UPSTREAM / 'build/dxmt-patches/apply.sh')], check=True)
     run_checked_recipe('fex-arm64ec')
     def run(*args): subprocess.run(args, cwd=UPSTREAM, check=True)
@@ -329,11 +346,14 @@ def build_native():
         '-DENABLE_VIXL_SIMULATOR=OFF', '-DENABLE_ZYDIS=OFF')
     run('cmake', '--build', 'FEX/build-ios', '--target', 'FEXCore', 'FEXCore_Base',
         'JemallocLibs', 'fmt', 'xxhash', 'cephes_128bit', 'softfloat_3e', '-j6')
-    wine = UPSTREAM / 'wine/build-macos'
-    wine.mkdir(exist_ok=True)
-    subprocess.run(['../configure', '--enable-win64', '--enable-archs=aarch64,arm64ec',
-                    '--without-x', '--without-freetype', '--disable-tests'], cwd=wine, check=True)
-    subprocess.run(['make', '-j6', 'include/all', 'tools/winebuild/winebuild', 'tools/widl/widl'], cwd=wine, check=True)
+    if madeira_archive.required(UPSTREAM):
+        run('bash', 'tools/build/build-wine.sh')
+    else:
+        wine = UPSTREAM / 'wine/build-macos'
+        wine.mkdir(exist_ok=True)
+        subprocess.run(['../configure', '--enable-win64', '--enable-archs=aarch64,arm64ec',
+                        '--without-x', '--without-freetype', '--disable-tests'], cwd=wine, check=True)
+        subprocess.run(['make', '-j6', 'include/all', 'tools/winebuild/winebuild', 'tools/widl/widl'], cwd=wine, check=True)
     for component in ('wineserver', 'ntdll-unix', 'win32u-unix'):
         run_checked_recipe(component)
     headers = UPSTREAM / 'build/dxmt-ios/shader-headers'
@@ -364,6 +384,19 @@ def build_native():
     text = text.replace(marker, '    if [ "$cpp" = dxbc_signature.cpp ]; then\n'
                         '        compile_cxx ' + shlex.quote(str(signature)) + ' "$name"\n'
                         '    else\n' + marker + '\n    fi')
+    if madeira_archive.required(UPSTREAM):
+        folder = UPSTREAM / 'dxmt/src/airconv/nt'
+        header = folder / 'dxbc_io_helper.hpp'
+        header.write_text(madeira_threads.apply_vertex_io_header(header.read_text()))
+        implementation = OUTPUT / 'embedding/dxbc_io_helper.cpp'
+        implementation.write_text(madeira_threads.apply_vertex_io((folder / 'dxbc_io_helper.cpp').read_text()))
+        original = 'compile_cxx "$DXMT_SRC/airconv/nt/dxbc_io_helper.cpp" dxbc_io_helper'
+        if text.count(original) != 1: raise ValueError('Madeira shader IO build recipe changed')
+        text = text.replace(original, 'compile_cxx ' + shlex.quote(str(implementation)) +
+                            ' dxbc_io_helper -iquote"$DXMT_SRC/airconv/nt"')
+        original = '$(git -C "$DXMT_ROOT" describe --always 2>/dev/null || echo unknown)'
+        if text.count(original) != 1: raise ValueError('Madeira DXMT version recipe changed')
+        text = text.replace(original, engine_pins.get('madeira')['dependencies']['dxmt'][:12])
     text = text.replace('INCLUDES="', 'INCLUDES="-iquote' + str(UPSTREAM / 'dxmt/src/airconv') + ' ', 1)
     marker = 'compile_objc "$DXMT_SRC/winemetal/unix/winemetal_unix.c" winemetal_unix'
     if text.count(marker) != 1: raise ValueError('Madeira Metal build recipe changed')
@@ -385,7 +418,7 @@ def build_native():
         members = subprocess.check_output(['xcrun', 'ar', '-t', str(UPSTREAM / 'app/Madeira' / name)], text=True).splitlines()
         if required not in members:
             raise ValueError('Missing required native archive member: ' + name + '/' + required)
-    run('bash', 'build/madeira-dock/build.sh', '--check')
+    madeira_components.build_dock(UPSTREAM)
 
 
 def file_digest(path):
@@ -405,6 +438,9 @@ def native_source_inventory():
         return inventory
     files, revisions = {}, {}
     modules = madeira_components.contract(UPSTREAM)
+    archived_files, archived_revisions = madeira_archive.file_modes(UPSTREAM) if madeira_archive.required(UPSTREAM) else ({}, {})
+    files.update({f'vendor/Madeira/{path}': mode for path, mode in archived_files.items()})
+    revisions.update({f'vendor/Madeira/{path}': revision for path, revision in archived_revisions.items()})
     def visit(repo, revision, required=False):
         label = repo.relative_to(ROOT).as_posix()
         revisions[label] = revision
@@ -420,6 +456,10 @@ def native_source_inventory():
             name = name.decode()
             if kind == 'commit':
                 child = (repo / name).relative_to(UPSTREAM).as_posix()
+                if child in (archived_revisions if madeira_archive.required(UPSTREAM) else {}):
+                    if archived_revisions[child] != blob:
+                        raise ValueError('Madeira archive revision does not match Git: ' + child)
+                    continue
                 required_child = child in ('FEX', 'wine', 'dxmt', 'madeira-dock',
                     'FEX/External/fmt', 'FEX/External/range-v3', 'FEX/External/rpmalloc',
                     'FEX/External/unordered_dense', 'FEX/External/vixl', 'FEX/External/xxhash',
@@ -456,6 +496,8 @@ def native_source_identity():
                 value = hashlib.sha256(madeira_threads.apply_fex(patches.get(name, path.read_bytes()).decode()).encode()).hexdigest()
             elif name == 'vendor/Madeira/FEX/Source/Windows/ARM64EC/Module.cpp':
                 value = hashlib.sha256(madeira_threads.apply_fex_arm64ec(patches.get(name, path.read_bytes()).decode()).encode()).hexdigest()
+            elif madeira_archive.required(UPSTREAM) and name == 'vendor/Madeira/dxmt/src/airconv/nt/dxbc_io_helper.hpp':
+                value = hashlib.sha256(madeira_threads.apply_vertex_io_header(path.read_text()).encode()).hexdigest()
             else: value = hashlib.sha256(patches.get(name, path.read_bytes())).hexdigest()
             observed_mode = '100755' if path.stat().st_mode & 0o111 else '100644'
         else:
@@ -480,7 +522,7 @@ def native_inputs():
                 ('native_source_inventory', native_source_inventory), ('native_source_identity', native_source_identity),
                 ('run_checked_recipe', run_checked_recipe), ('stage_crypto_libraries', stage_crypto_libraries))},
             'files': {name: file_digest(ROOT / name) for name in (
-                'ci/madeira_managed_patches.py', 'ci/madeira_components.py', 'ci/runtime-inputs.json', 'ci/local_build_tools.py', 'ci/fetch-runtime-inputs.py', 'ci/engine_pins.py', 'ci/madeira_audio_volume.py', 'ci/madeira_threads.py',
+                'ci/madeira_archive.py', 'ci/madeira_managed_patches.py', 'ci/madeira_components.py', 'ci/runtime-inputs.json', 'ci/local_build_tools.py', 'ci/fetch-runtime-inputs.py', 'ci/engine_pins.py', 'ci/madeira_audio_volume.py', 'ci/madeira_threads.py',
                 'iridium/apps/ios/RuntimeBridge/IRAudioVolume.c', 'iridium/apps/ios/RuntimeBridge/IRAudioVolume.h',
                 'iridium/apps/ios/RuntimeBridge/IRWindowsThreads.c', 'iridium/apps/ios/RuntimeBridge/IRWindowsThreads.h',
                 'iridium/apps/ios/RuntimeBridge/IRWindowsMetal.h', 'iridium/apps/ios/RuntimeBridge/IRWindowsJITPool.h', 'iridium/apps/ios/RuntimeBridge/IRWindowsMetalEvents.h')},

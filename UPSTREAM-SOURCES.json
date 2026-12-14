@@ -2,12 +2,12 @@
   "frontend_runtime": {
     "path": "vendor/Madeira",
     "upstream": "https://github.com/willfaust/Madeira",
-    "revision": "5fda6a0e9543e5de1df010aff35748ab913fd0d9",
+    "revision": "9a05b631580f709cce57e03f6bfd3e784e5a1f9d",
     "dependencies": {
-      "FEX": "1dc6ed4932bd231df1c53dd7b8043ffdee0ac34a",
-      "wine": "80c859a76e1073bd41095b1b0abc43135efdd475",
-      "dxmt": "1f617cd5bbe7a71bc0ad9083589cb44c747cdc9b",
-      "madeira-dock": "67780ba92e60dbfac4fe80eaf2ce34b9ea1a1c60"
+      "FEX": "a43e0b919bf0d44ce4e5e30fee50b436db56da0a",
+      "wine": "c34f0c9768e4da3f7562a4e3673b8b34c16fa6c0",
+      "dxmt": "a648cf914e5b0ea804ec7f42635bbd6cbdde585f",
+      "madeira-dock": "9ce5d634fd7c72ad32292d007d533de84beb6a56"
     },
     "presentation": "iridium/apps/ios/MadeiraFrontend",
     "native_build": "ci/build-madeira-ipa.sh",
@@ -19,6 +19,12 @@
       "freetype": {
         "revision": "42608f77f20749dd6ddc9e0536788eaad70ea4b5"
       }
+    },
+    "version": "0.2.181",
+    "sourceArchive": {
+      "url": "https://github.com/camhoc/Madeira/releases/download/0.2.181-og/Madeira.Nightly.0.2.181.og.source.zip",
+      "sha256": "12a17825ac4b03c37058288b0b204b9103d4a30444e705991634c97b0806511e",
+      "size": 196620072
     }
   },
   "snapshots": [

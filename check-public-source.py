@@ -63,6 +63,13 @@ def source_files(root):
             elif path.is_file(): yield path
     else:
         yield from root.rglob('*')
+    if root == ROOT / 'vendor/Madeira':
+        sys.path.insert(0, str(ROOT / 'ci'))
+        import madeira_archive
+        if madeira_archive.ARCHIVE and madeira_archive.archive_path(root).exists():
+            files, _ = madeira_archive.file_modes(root)
+            for name in files:
+                yield root / name
 
 for path in source_files(ROOT):
     if not path.is_file() or ".git" in path.relative_to(ROOT).parts or path == Path(__file__).resolve():

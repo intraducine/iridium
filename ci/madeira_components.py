@@ -12,6 +12,8 @@ import struct
 import subprocess
 import tempfile
 
+import madeira_archive
+
 EXTRA = ('windows', 'moltenvk', 'zink', 'mesa-d3d12', 'vulkan-pe', 'kosmickrisp')
 
 
@@ -95,7 +97,11 @@ def contract(upstream):
         def input_key(name, sdk):
             key = upstream_key(name, sdk)
             if name == 'windows':
-                return hashlib.sha256(key.encode() + windows_symbol_recipe()).hexdigest()
+                key = hashlib.sha256(key.encode() + windows_symbol_recipe()).hexdigest()
+            if madeira_archive.required(upstream):
+                key = hashlib.sha256(key.encode() + madeira_archive.ARCHIVE['sha256'].encode()
+                                     + inspect.getsource(build_recipe).encode()
+                                     + inspect.getsource(stage_nightly_windows_recipes).encode()).hexdigest()
             return key
 
         module.input_key = input_key
@@ -171,6 +177,44 @@ def prepare_source_metadata(upstream):
             sources.append((child, url, revisions[name]))
 
 
+def build_dock(upstream):
+    if not madeira_archive.required(upstream):
+        subprocess.run(['bash', 'build/madeira-dock/build.sh', '--check'], cwd=upstream, check=True)
+        return
+    script = (upstream / 'build/madeira-dock/build.sh').read_text()
+    markers = {
+        'DIR="$(cd "$(dirname "$0")" && pwd)"': 'DIR=' + shlex.quote(str(upstream / 'build/madeira-dock')),
+        'bash "$REPO_ROOT/build/dock-patches/apply.sh"': ': # Applied in the pinned Nightly archive',
+        '$(git -C "$SRC" rev-parse HEAD 2>/dev/null || echo unknown)': madeira_archive.SOURCE['dependencies']['madeira-dock'],
+    }
+    for old, new in markers.items():
+        if script.count(old) != 1: raise ValueError('Madeira Dock recipe changed: ' + old)
+        script = script.replace(old, new)
+    subprocess.run(['bash', '-c', script, '--', '--check'], cwd=upstream, check=True)
+
+
+def stage_nightly_windows_recipes(upstream, destination):
+    root = 'R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"'
+    replacement = 'R=' + shlex.quote(str(upstream))
+    patch_call = 'bash "$R/build/fex-patches/apply.sh"'
+    for unit in ('fex-arm64ec', 'fex-wow64'):
+        text = (upstream / 'build' / unit / 'build.sh').read_text()
+        if text.count(root) != 1 or text.count(patch_call) != 1:
+            raise ValueError('Madeira Windows translator recipe changed: ' + unit)
+        text = text.replace(root, replacement).replace(patch_call, ': # Applied in the pinned Nightly archive')
+        (destination / (unit + '.sh')).write_text(text)
+    text = (upstream / 'build/windows-runtime/build.sh').read_text()
+    if text.count(root) != 1: raise ValueError('Madeira Windows recipe root changed')
+    text = text.replace(root, replacement)
+    for unit in ('fex-arm64ec', 'fex-wow64'):
+        call = 'bash "$R/build/' + unit + '/build.sh"'
+        if text.count(call) != 1: raise ValueError('Madeira Windows translator entry changed: ' + unit)
+        text = text.replace(call, 'bash ' + shlex.quote(str(destination / (unit + '.sh'))))
+    recipe = destination / 'windows-runtime.sh'
+    recipe.write_text(text)
+    return recipe
+
+
 def build_recipe(upstream, name, env):
     script = (upstream / 'tools/build/build-runtime-component.sh').read_text()
     replacements = {
@@ -185,14 +229,27 @@ def build_recipe(upstream, name, env):
         'xcodebuild -downloadComponent MetalToolchain':
             'xcrun --sdk iphoneos --find metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain',
     }
+    old_brew = '[ ${#deps[@]} -eq 0 ] || brew install "${deps[@]}"'
+    if old_brew not in script:
+        old = '    brew install "${deps[@]}"'
+        replacements[old] = replacements.pop(old_brew)
+    if madeira_archive.required(upstream):
+        replacements['git -C "$ROOT" submodule update --init --recursive wine dxmt FEX'] = ': # Verified archive dependencies'
+        replacements['dock) git -C "$ROOT" submodule update --init madeira-dock ;;'] = 'dock) : ;;'
     for old, new in replacements.items():
         if script.count(old) != 1: raise ValueError('Madeira component bootstrap changed: ' + old)
         script = script.replace(old, new)
     if name == 'windows':
         script += '\nGOG_CC="$ROOT/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/aarch64-w64-mingw32-clang" bash "$ROOT/build/gog-galaxy-service/build.sh"\n'
     # Installers may read stdin; keep it separate from the remaining shell program.
-    subprocess.run(['bash', '-c', script, '--', name], stdin=subprocess.DEVNULL, text=True,
-                   cwd=upstream, env=env, check=True)
+    with tempfile.TemporaryDirectory(prefix='iridium-madeira-recipe-') as folder:
+        if name == 'windows' and madeira_archive.required(upstream):
+            entry = 'bash "$ROOT/build/windows-runtime/build.sh"'
+            if script.count(entry) != 1: raise ValueError('Madeira runtime build entry changed')
+            recipe = stage_nightly_windows_recipes(upstream, Path(folder))
+            script = script.replace(entry, 'bash ' + shlex.quote(str(recipe)))
+        subprocess.run(['bash', '-c', script, '--', name], stdin=subprocess.DEVNULL, text=True,
+                       cwd=upstream, env=env, check=True)
 
 
 def build(upstream, sdk):
