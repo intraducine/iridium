@@ -155,6 +155,7 @@ enum { noErr=0, IOS_MAX_STREAMS=2 };
 struct ios_stream { float level; };
 static _Atomic(struct ios_stream *) g_mix[IOS_MAX_STREAMS];
 static _Atomic int g_ios_audio_paused, g_bg_mute, g_gain_permille=1000;
+static int g_pp_audio_nan_on=1;
 static void ios_apply_gain(float*out,size_t count,int gain) { for(size_t i=0;i<count;i++) out[i]*=gain/1000.0f; }
 static struct { unsigned rate, channels; _Atomic(unsigned) cb_epoch, clamped; } g_dev;
 static void ios_mix_stream(struct ios_stream *s, float *out, UInt32 frames, UInt32 channels, UInt32 rate) {

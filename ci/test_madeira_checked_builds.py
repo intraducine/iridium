@@ -65,7 +65,9 @@ class CheckedBuildTests(unittest.TestCase):
             output = app / 'libntdll_unix.a'; output.write_bytes(b'previous app archive')
             executable(root / 'build/crypto-unix/gen_gnutls_symtab.sh', 'exit 0')
             executable(root / 'bin/xcrun', 'case "$*" in *--show-sdk-path*) echo /fake/sdk; exit 0;; *) exit 1;; esac')
-            env = dict(os.environ, PATH=str(root / 'bin') + os.pathsep + os.environ['PATH'])
+            # This fixture deliberately has no Wine OpenGL tree. Reach the
+            # compiler failure instead of tripping the separate OpenGL gate.
+            env = dict(os.environ, PATH=str(root / 'bin') + os.pathsep + os.environ['PATH'], MADEIRA_WINE_OPENGL_PATCH='0')
             with patch.object(build, 'UPSTREAM', root), patch.object(build, 'OUTPUT', root / 'output'):
                 with self.assertRaises(subprocess.CalledProcessError):
                     build.run_checked_recipe('ntdll-unix', env=env)

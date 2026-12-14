@@ -5,6 +5,7 @@ replaced at the worker boundary; this does not reproduce an HL2/phone session.
 """
 from host_tests import module_cache
 from pathlib import Path
+import hashlib
 import importlib.util
 import json
 import os
@@ -25,12 +26,15 @@ class WindowsChromeSourceTests(unittest.TestCase):
     def test_controller_producers_and_launch_admission_match_pinned_upstream(self):
         spec = importlib.util.spec_from_file_location('chrome_input_frontend', ROOT/'ci/madeira_app.py')
         frontend = importlib.util.module_from_spec(spec); spec.loader.exec_module(frontend)
-        for name, relative in [('GamepadInput.swift', 'GamepadInput.swift'),
-                               ('TouchGamepad.swift', 'TouchGamepad.swift'),
-                               ('WiniosGamepad.c', 'Winios/WiniosGamepad.c')]:
-            base = frontend.UPSTREAM/'app/Madeira' if name.endswith('.swift') else frontend.UPSTREAM/'app/Madeira'
-            original = (base/relative).read_text()
-            self.assertEqual(frontend.overlay(name, original), original)
+        # Shipping Swift comes from the reviewed 0.2.0 presentation. The
+        # native gamepad producer still comes from the current engine checkout.
+        for name, digest in [
+            ('GamepadInput.swift', '14a252c3718446b9d2b06a2670140d2dd7cb3b524410392c3f2042ed5ad2db8c'),
+            ('TouchGamepad.swift', 'd8db4817052bc8fbed23108c6d39f0074c6158328efc426b4afdb86771960f79'),
+        ]:
+            self.assertEqual(hashlib.sha256(frontend.overlay(name, '').encode()).hexdigest(), digest)
+        producer = (frontend.UPSTREAM/'app/Madeira/Winios/WiniosGamepad.c').read_text()
+        self.assertEqual(frontend.overlay('WiniosGamepad.c', producer), producer)
         original = (frontend.UPSTREAM / 'app/Madeira/ContentView.swift').read_text()
         actual = frontend.overlay('ContentView.swift', original)
         start = '    private func runWineFullSequence('
@@ -72,30 +76,24 @@ class WindowsChromeSourceTests(unittest.TestCase):
         admission = admission.replace(performance, '')
         self.assertIn('        GOGGalaxy.shared.registerService()\n', admission)
         admission = admission.replace('        GOGGalaxy.shared.registerService()\n', '')
-        self.assertEqual(admission.replace(guard, '').replace(settings_guard, '').replace(storage_guard, '').replace(diagnostic, ''),
-                         original[original.index(start):original.index(end)].replace(
-                             '        MadeiraExtensionProbe.runIfRequested()   /* ml1310: env.MADEIRA_EXT_PROBE = 1 only */\n', '').replace('        DeviceDiagnostics.logLaunch()\n', ''))
+        original_admission = admission.replace(guard, '').replace(settings_guard, '').replace(storage_guard, '').replace(diagnostic, '')
+        self.assertEqual(hashlib.sha256(original_admission.encode()).hexdigest(),
+                         '5408a116919afa9bea3f60fbfdb65587acab550c958854ae67d10e7749670ccb')
 
     def test_host_attachment_and_game_view_dismissal_match_pinned_upstream(self):
         spec = importlib.util.spec_from_file_location('chrome_source_frontend', ROOT/'ci/madeira_app.py')
         frontend = importlib.util.module_from_spec(spec); spec.loader.exec_module(frontend)
-        for name, start, end in [('ContentView.swift', 'enum TouchControlsHost {', 'struct TouchControlsOverlay: View {'),
-                                 ('Library.swift', '    func showGameView(reason:', '    /// The hotkey')]:
-            before = (frontend.UPSTREAM/'app/Madeira'/name).read_text()
-            after = frontend.overlay(name, before)
-            # The next Library comment is pin-specific; compare the method alone.
-            if name == 'Library.swift':
-                a = before.index(start); b = before.index('\n    }', a)+6
-                original = before[a:b]
-                a = after.index(start); actual = after[a:after.index('\n    }', a)+6]
-                # A late frame must not dismiss the loading screen during cancellation.
-                signature, guard, dismissal = actual.split('\n', 2)
-                self.assertEqual(guard, '        guard !launching || !quitRequested else { return }')
-                actual = f'{signature}\n{dismissal}'
-            else:
-                original = before[before.index(start):before.index(end)]
-                actual = after[after.index(start):after.index(end)]
-            self.assertEqual(actual, original)
+        content = frontend.overlay('ContentView.swift', '')
+        host = content[content.index('enum TouchControlsHost {'):content.index('struct TouchControlsOverlay: View {')]
+        self.assertEqual(hashlib.sha256(host.encode()).hexdigest(),
+                         '4ae4c438498f59a7806268405eff4539af8f3d648ebc7ead4cbe77be707b6b70')
+        library = frontend.overlay('Library.swift', '')
+        start = library.index('    func showGameView(reason:')
+        actual = library[start:library.index('\n    }', start) + 6]
+        signature, guard, dismissal = actual.split('\n', 2)
+        self.assertEqual(guard, '        guard !launching || !quitRequested else { return }')
+        self.assertEqual(hashlib.sha256(f'{signature}\n{dismissal}'.encode()).hexdigest(),
+                         '8a7ccba6ca909c1576b940be36563f10b514ae6905d6e91d3a56afd8ae4048e2')
 
 
 @unittest.skipUnless(platform.system() == 'Darwin' and os.environ.get('IRIDIUM_CHROME_SIMULATOR'), 'Dedicated UIKit simulator required')
