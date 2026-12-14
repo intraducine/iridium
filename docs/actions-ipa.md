@@ -72,8 +72,10 @@ App build logs include Xcode's build timing summary.
 
 Manual builds can reuse passed full host checks from a same-repository pull
 request when the PR head matches the build revision and the tested merge tree
-matches the build tree. The host tools must also match. Guide-only PRs do not
-produce full-suite receipts.
+matches the build tree. The host tools must also match. A manual build can wait
+up to 20 minutes for an eligible PR check already in progress. It runs the full
+suite if no verified result is available. Guide-only PRs do not produce
+full-suite receipts.
 
 Madeira compiler inputs are in `ci/madeira-frontend.py`. App staging, linking,
 and bundle checks live in `ci/madeira_app.py`, outside the compiler cache key.

@@ -24,7 +24,7 @@ class HostTestReuseTests(unittest.TestCase):
 
     def check(self, run, artifacts):
         with patch.object(host, 'api', side_effect=[{'workflow_runs': [run]}, {'artifacts': artifacts}]):
-            return host.verified_run(self.repo, self.revision, self.artifact)
+            return host.verified_run(self.repo, self.revision, self.tree, self.artifact)
 
     def test_successful_same_repository_run_with_exact_receipt_reuses(self):
         for event in ('push', 'workflow_dispatch', 'pull_request'):
@@ -38,7 +38,7 @@ class HostTestReuseTests(unittest.TestCase):
                        {'event': 'pull_request_target'}, {'conclusion': 'failure'}, {'id': '../42'}):
             run = self.producer(); run.update(change)
             with self.subTest(change=change), patch.object(host, 'api', return_value={'workflow_runs': [run]}) as api:
-                self.assertEqual(host.verified_run(self.repo, self.revision, self.artifact), (None, False))
+                self.assertEqual(host.verified_run(self.repo, self.revision, self.tree, self.artifact), (None, False))
                 api.assert_called_once()
 
     def test_missing_expired_duplicate_or_other_toolchain_receipts_require_tests(self):
@@ -59,10 +59,33 @@ class HostTestReuseTests(unittest.TestCase):
     def test_running_check_waits_and_failed_check_does_not_pass(self):
         run = self.producer(); run.update(status='in_progress', conclusion=None)
         with patch.object(host, 'api', return_value={'workflow_runs': [run]}):
-            self.assertEqual(host.verified_run(self.repo, self.revision, self.artifact), (None, True))
+            self.assertEqual(host.verified_run(self.repo, self.revision, self.tree, self.artifact), (None, True))
         run['event'] = 'pull_request'
         with patch.object(host, 'api', return_value={'workflow_runs': [run]}):
-            self.assertEqual(host.verified_run(self.repo, self.revision, self.artifact), (None, False))
+            self.assertEqual(host.verified_run(self.repo, self.revision, self.tree, self.artifact), (None, False))
+
+    def test_wait_only_for_pending_pr_with_the_exact_full_suite_tree(self):
+        base, merge = 'd' * 40, 'e' * 40
+        run = self.producer()
+        run.update(event='pull_request', status='in_progress', conclusion=None,
+                   pull_requests=[{'number': 111, 'head': {'sha': self.revision}, 'base': {'sha': base}}])
+        pull = {'state': 'open', 'head': {'sha': self.revision}, 'base': {'sha': base},
+                'merge_commit_sha': merge, 'changed_files': 5}
+        commit = {'tree': {'sha': self.tree}, 'parents': [{'sha': base}, {'sha': self.revision}]}
+        for expected, responses in (
+            (True, [pull, commit]),
+            (False, [pull, dict(commit, tree={'sha': base})]),
+            (False, [pull, dict(commit, parents=[{'sha': self.revision}])]),
+            (False, [dict(pull, base={'sha': merge})]),
+            (False, [dict(pull, changed_files=1), commit,
+                     [{'filename': 'README.md', 'status': 'modified'}]]),
+            (True, [dict(pull, changed_files=1), commit,
+                    [{'filename': 'ci/host_tests.py', 'status': 'modified'}]]),
+        ):
+            with self.subTest(expected=expected, responses=responses), patch.object(
+                    host, 'api', side_effect=[{'workflow_runs': [run]}, *responses]):
+                self.assertEqual(host.verified_run(self.repo, self.revision, self.tree, self.artifact),
+                                 (None, expected))
 
     def test_environment_key_changes_with_tools_sdk_python_and_image(self):
         with patch.object(host.shutil, 'which', return_value=sys.executable), \
