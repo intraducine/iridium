@@ -615,6 +615,8 @@ The GnuTLS symbol generator writes to the build directory so it preserves
 the tracked table and the native source audit. The Windows target selector
 keeps the D3D12 source note as metadata. It uses Madeira’s pinned x64 copies
 for DLLs Wine 11.22 restricts to i386, and checks their original bytes.
+The ARM64EC DXMT link uses the MinGW indirect-call helper and a private copy
+of the Wine CRT archive without its duplicate helper.
 
 Iridium adapts the Nightly Wine and FEX thread lifecycle and shared JIT pool
 paths. The DXMT adapter tracks owned Metal objects, keeps listener cleanup, and

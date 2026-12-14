@@ -222,6 +222,40 @@ def stage_nightly_windows_recipes(upstream, destination):
         call = 'bash "$R/build/' + unit + '/build.sh"'
         if text.count(call) != 1: raise ValueError('Madeira Windows translator entry changed: ' + unit)
         text = text.replace(call, 'bash ' + shlex.quote(str(destination / (unit + '.sh'))))
+    # DXMT links with the MinGW CRT. Its chpe.o owns the ARM64EC adjustor
+    # thunk and the loader metadata. Give Meson a private copy of Wine's CRT
+    # without the duplicate helper, leaving Wine's own links alone.
+    dxmt_paths = {
+        '    X="$W/dxmt-$arch.ini"': r'''    X="$W/dxmt-$arch.ini"
+    DXMT_WINE="$W"
+    if [ "$arch" = arm64ec ]; then
+        DXMT_WINE="$W/.iridium-dxmt"
+        CRT="libs/winecrt0/arm64ec-windows/libwinecrt0.a"
+        symbols=$("$TC/llvm-ar" p "$W/$CRT" arm64ec.o |
+            "$TC/llvm-nm" --extern-only --defined-only --just-symbol-name -)
+        # Clang may also emit the header's inline fast-fail and its entry thunk.
+        if ! grep -Fxq '__icall_helper_arm64ec' <<< "$symbols" ||
+            grep -Fxv -e '__icall_helper_arm64ec' -e '#__fastfail' -e '$ientry_thunk$cdecl$v$i8' <<< "$symbols"; then
+            echo 'Wine ARM64EC CRT helper exports changed' >&2
+            exit 1
+        fi
+        mkdir -p "$DXMT_WINE/${CRT%/*}"
+        ln -sfn "$W/dlls" "$DXMT_WINE/dlls"
+        ln -sfn "$W/tools" "$DXMT_WINE/tools"
+        cp "$W/$CRT" "$DXMT_WINE/$CRT.tmp"
+        "$TC/llvm-ar" d "$DXMT_WINE/$CRT.tmp" arm64ec.o
+        mv "$DXMT_WINE/$CRT.tmp" "$DXMT_WINE/$CRT"
+    fi''',
+        '-Dwine_build_path="$W"': '-Dwine_build_path="$DXMT_WINE"',
+        '    fi\n    SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" meson compile':
+            '    elif [ "$arch" = arm64ec ]; then\n'
+            '        meson configure "$B" -Dwine_build_path="$DXMT_WINE"\n'
+            '    fi\n    SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" meson compile',
+    }
+    for old, new in dxmt_paths.items():
+        if text.count(old) != 1:
+            raise ValueError('Madeira DXMT link recipe changed: ' + old)
+        text = text.replace(old, new)
     driver = upstream / 'build/windows-runtime/targets.py'
     source = driver.read_text()
     driver_root = 'ROOT = Path(__file__).resolve().parents[2]'

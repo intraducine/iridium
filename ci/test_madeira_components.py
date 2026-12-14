@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RuntimeComponentTests(unittest.TestCase):
-    def test_nightly_windows_recipe_keeps_the_d3d12_source_note_out_of_wine_targets(self):
+    def test_nightly_windows_recipe_selects_wine_targets_and_scopes_crt_to_dxmt(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             upstream = root / 'Madeira'
@@ -33,7 +33,42 @@ class RuntimeComponentTests(unittest.TestCase):
                 'bash "$R/build/fex-wow64/build.sh"\n'
                 'python3 "$R/build/windows-runtime/targets.py" arm64ec list\n'
                 'python3 "$R/build/windows-runtime/targets.py" aarch64 install\n'
-                'python3 "$R/build/windows-runtime/targets.py" closure\n')
+                'python3 "$R/build/windows-runtime/targets.py" closure\n'
+                'TC="$R/bin"\n'
+                'xcrun() { echo /sdk; }\n'
+                'meson() { printf "%s\\n" "$@" >> "$R/meson.log"; }\n'
+                'for arch in arm64ec aarch64; do\n'
+                '    W="$R/wine/build-arm64ec"\n'
+                '    [ "$arch" != aarch64 ] || W="$R/wine/build-macos"\n'
+                '    B="$R/dxmt/build-$arch"\n'
+                '    X="$W/dxmt-$arch.ini"\n'
+                '    if [ ! -f "$B/build.ninja" ]; then\n'
+                '        meson setup "$B" -Dwine_build_path="$W"\n'
+                '    fi\n'
+                '    SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" meson compile -C "$B"\n'
+                'done\n')
+            arm64ec = upstream / 'wine/build-arm64ec'
+            arm64 = upstream / 'wine/build-macos'
+            crt = Path('libs/winecrt0/arm64ec-windows/libwinecrt0.a')
+            (arm64ec / crt).parent.mkdir(parents=True)
+            (arm64ec / 'dlls').mkdir()
+            (arm64ec / 'tools').mkdir()
+            arm64.mkdir()
+            (arm64ec / crt).write_text('original Wine archive')
+            tools = upstream / 'bin'
+            tools.mkdir()
+            (tools / 'llvm-ar').write_text('#!/bin/sh\n'
+                'case "$1" in\n'
+                'p) test -f "$2" && test "$3" = arm64ec.o && printf object ;;\n'
+                'd) test "$3" = arm64ec.o && printf "DXMT archive" > "$2" ;;\n'
+                '*) exit 1 ;;\n'
+                'esac\n')
+            (tools / 'llvm-nm').write_text('#!/bin/sh\n'
+                'test "$(cat)" = object || exit 1\n'
+                'printf "%s\\n" "__icall_helper_arm64ec" "#__fastfail" \'$ientry_thunk$cdecl$v$i8\'\n'
+                '[ -z "$EXTRA_SYMBOL" ] || printf "%s\\n" "$EXTRA_SYMBOL"\n')
+            for tool in tools.iterdir():
+                tool.chmod(0o755)
             driver = windows / 'targets.py'
             driver.write_text('from pathlib import Path\n'
                 'ROOT = Path(__file__).resolve().parents[2]\n'
@@ -50,8 +85,27 @@ class RuntimeComponentTests(unittest.TestCase):
                 'assert select("arm64ec", [Path("crtdll.dll"), Path("kernelbase.dll")]) == ["kernelbase.dll"]\n'
                 'assert select("i386", [Path("crtdll.dll")]) == ["crtdll.dll"]\n')
             before = driver.read_bytes()
-            subprocess.run(['bash', '-e', str(components.stage_nightly_windows_recipes(upstream, stage))], check=True)
+            recipe = components.stage_nightly_windows_recipes(upstream, stage)
+            subprocess.run(['bash', '-euo', 'pipefail', str(recipe)], check=True)
             self.assertEqual(driver.read_bytes(), before)
+            overlay = arm64ec / '.iridium-dxmt'
+            self.assertEqual((arm64ec / crt).read_text(), 'original Wine archive')
+            self.assertEqual((overlay / crt).read_text(), 'DXMT archive')
+            self.assertEqual((overlay / 'dlls').resolve(), (arm64ec / 'dlls').resolve())
+            self.assertEqual((overlay / 'tools').resolve(), (arm64ec / 'tools').resolve())
+            log = upstream / 'meson.log'
+            self.assertIn(f'-Dwine_build_path={overlay}', log.read_text())
+            self.assertIn(f'-Dwine_build_path={arm64}', log.read_text())
+            ninja = upstream / 'dxmt/build-arm64ec/build.ninja'
+            ninja.parent.mkdir(parents=True)
+            ninja.touch()
+            log.unlink()
+            subprocess.run(['bash', '-euo', 'pipefail', str(recipe)], check=True)
+            self.assertIn(f'configure\n{ninja.parent}\n-Dwine_build_path={overlay}', log.read_text())
+            result = subprocess.run(['bash', '-euo', 'pipefail', str(recipe)], text=True,
+                env=dict(os.environ, EXTRA_SYMBOL='other_public_export'), capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Wine ARM64EC CRT helper exports changed', result.stderr)
 
     def test_recipe_installer_cannot_consume_remaining_commands(self):
         with tempfile.TemporaryDirectory() as scratch:
