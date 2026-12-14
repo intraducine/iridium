@@ -114,9 +114,10 @@ def contract(upstream):
                 key = hashlib.sha256(key.encode() + madeira_archive.ARCHIVE['sha256'].encode()
                                      + inspect.getsource(build_recipe).encode()
                                      + inspect.getsource(stage_nightly_windows_recipes).encode()).hexdigest()
-                if name == 'zink':
+                if name in ('zink', 'kosmickrisp'):
                     key = hashlib.sha256(key.encode()
-                                         + inspect.getsource(stage_nightly_zink_recipe).encode()).hexdigest()
+                                         + inspect.getsource(stage_nightly_graphics_recipe).encode()
+                                         + inspect.getsource(nightly_kosmickrisp_mesa).encode()).hexdigest()
             return key
 
         module.input_key = input_key
@@ -284,16 +285,36 @@ def stage_nightly_windows_recipes(upstream, destination):
     return recipe
 
 
-def stage_nightly_zink_recipe(upstream, destination):
+def nightly_kosmickrisp_mesa(upstream):
+    recipe = (upstream / 'build/mesa-ios/build-kosmickrisp.sh').read_text()
+    pin = re.search(r'^# Source: Mesa (\d+\.\d+\.\d+) \(https://archive\.mesa3d\.org/'
+                    r'mesa-\1\.tar\.xz, sha256\n# ([0-9a-f]{64})\), with$', recipe, re.M)
+    if not pin or f'$WORK/mesa-{pin[1]}' not in recipe:
+        raise ValueError('Missing matching Mesa version and checksum in the KosmicKrisp recipe')
+    return pin.groups()
+
+
+def stage_nightly_graphics_recipe(upstream, destination, name):
     script = (upstream / 'tools/build/prepare-graphics.sh').read_text()
     root = 'R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"'
-    zink = '        MESA_BUILD="$GRAPHICS_WORK/obj" bash "$R/build/mesa-ios/build.sh"'
-    if script.count(root) != 1 or script.count(zink) != 1:
-        raise ValueError('Madeira Zink recipe changed')
-    # Newer Flex requests POSIX headers in its generated C file. That hides
-    # Apple's byte-order names. Use Clang's target macros for this Mesa build.
+    if script.count(root) != 1:
+        raise ValueError('Madeira graphics recipe root changed')
     script = script.replace(root, 'R=' + shlex.quote(str(upstream)))
-    script = script.replace(zink, r'''        python3 - "$MESA_SRC/src/util/u_endian.h" <<'PYTHON'
+    if name == 'kosmickrisp':
+        # The upstream bootstrap still names the prior Mesa release. Match the
+        # actual version required by the driver and the patches it applies.
+        version, digest = nightly_kosmickrisp_mesa(upstream)
+        old = '    mesa 26.2.4 bce5f7fbebb934373b86c999a064d52fb5065878dc57f287f95346648ec832e9'
+        if script.count(old) != 1:
+            raise ValueError('Madeira KosmicKrisp source selection changed')
+        script = script.replace(old, f'    mesa {version} {digest}')
+    else:
+        zink = '        MESA_BUILD="$GRAPHICS_WORK/obj" bash "$R/build/mesa-ios/build.sh"'
+        if script.count(zink) != 1:
+            raise ValueError('Madeira Zink recipe changed')
+        # Newer Flex requests POSIX headers in its generated C file. That hides
+        # Apple's byte-order names. Use Clang's target macros for this Mesa build.
+        script = script.replace(zink, r'''        python3 - "$MESA_SRC/src/util/u_endian.h" <<'PYTHON'
 from pathlib import Path
 import sys
 
@@ -311,7 +332,7 @@ if source.count(apple) != 1:
     header.write_text(source.replace(original, apple))
 PYTHON
 ''' + zink)
-    recipe = destination / 'zink.sh'
+    recipe = destination / (name + '.sh')
     recipe.write_text(script)
     return recipe
 
@@ -365,11 +386,11 @@ def build_recipe(upstream, name, env):
             if script.count(entry) != 1: raise ValueError('Madeira runtime build entry changed')
             recipe = stage_nightly_windows_recipes(upstream, Path(folder))
             script = script.replace(entry, 'bash ' + shlex.quote(str(recipe)))
-        if name == 'zink' and madeira_archive.required(upstream):
+        if name in ('zink', 'kosmickrisp') and madeira_archive.required(upstream):
             command = 'bash "$ROOT/tools/build/prepare-graphics.sh"'
             if script.count(command) != 1:
                 raise ValueError('Madeira graphics build entry changed')
-            recipe = stage_nightly_zink_recipe(upstream, Path(folder))
+            recipe = stage_nightly_graphics_recipe(upstream, Path(folder), name)
             script = script.replace(command, 'bash ' + shlex.quote(str(recipe)))
         subprocess.run(['bash', '-c', script, '--', name], stdin=subprocess.DEVNULL, text=True,
                        cwd=upstream, env=env, check=True)

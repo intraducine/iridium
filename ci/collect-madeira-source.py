@@ -12,6 +12,8 @@ import tarfile
 import tempfile
 import ppsspp_atlas_resources as atlas
 import madeira_app
+import madeira_archive
+import madeira_components
 
 ROOT = Path(__file__).resolve().parents[1]
 FREETYPE_PIN = engine_pins.get('madeira')['buildDependencies']['freetype']
@@ -184,17 +186,21 @@ def collect_graphics_sources(stage, revisions):
             git_sources.append({'path': repo.relative_to(ROOT).as_posix(), 'url': url})
     cache = toolchains / 'mesa-d3d12'
     graphics = toolchains / 'graphics'
-    archives = [graphics / 'mesa-25.0.7.tar.xz', graphics / 'mesa-26.2.4.tar.xz', cache / 'mesa-26.2.4.tar.xz',
-        cache / 'dxc_2026_09_29.zip', cache / 'zlib-1.3.1.tar.gz', cache / 'zlib_1.3.1-1_patch.zip']
-    headers = build.UPSTREAM / 'build/mesa-d3d12/work/mesa-26.2.4/subprojects/DirectX-Headers-1.0'
     mesa_recipe = (build.UPSTREAM / 'build/mesa-d3d12/build.sh').read_text()
+    d3d12_mesa = variable(mesa_recipe, 'MESA_VERSION')
+    d3d12_digest = variable(mesa_recipe, 'MESA_SHA256')
+    kk_mesa, kk_digest = (madeira_components.nightly_kosmickrisp_mesa(build.UPSTREAM)
+                         if madeira_archive.required(build.UPSTREAM) else (d3d12_mesa, d3d12_digest))
+    archives = [graphics / 'mesa-25.0.7.tar.xz', graphics / f'mesa-{kk_mesa}.tar.xz', cache / f'mesa-{d3d12_mesa}.tar.xz',
+        cache / 'dxc_2026_09_29.zip', cache / 'zlib-1.3.1.tar.gz', cache / 'zlib_1.3.1-1_patch.zip']
+    headers = build.UPSTREAM / f'build/mesa-d3d12/work/mesa-{d3d12_mesa}/subprojects/DirectX-Headers-1.0'
     checkout(headers, variable(mesa_recipe, 'DXHEADERS_URL'), variable(mesa_recipe, 'DXHEADERS_COMMIT'))
     snapshot(headers, stage / headers.relative_to(ROOT), revisions, source_root=stage)
     git_sources.append({'path': headers.relative_to(ROOT).as_posix(), 'url': 'https://github.com/microsoft/DirectX-Headers.git'})
     sources = [
         ('https://archive.mesa3d.org/mesa-25.0.7.tar.xz', '592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6'),
-        ('https://archive.mesa3d.org/mesa-26.2.4.tar.xz', variable(mesa_recipe, 'MESA_SHA256')),
-        ('https://archive.mesa3d.org/mesa-26.2.4.tar.xz', variable(mesa_recipe, 'MESA_SHA256')),
+        (f'https://archive.mesa3d.org/mesa-{kk_mesa}.tar.xz', kk_digest),
+        (f'https://archive.mesa3d.org/mesa-{d3d12_mesa}.tar.xz', d3d12_digest),
         (variable(mesa_recipe, 'DXC_URL'), variable(mesa_recipe, 'DXC_SHA256')),
         (variable(mesa_recipe, 'ZLIB_URL'), variable(mesa_recipe, 'ZLIB_SHA256')),
         (variable(mesa_recipe, 'ZLIB_PATCH_URL'), variable(mesa_recipe, 'ZLIB_PATCH_SHA256'))]

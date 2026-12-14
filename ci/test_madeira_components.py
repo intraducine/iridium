@@ -125,7 +125,7 @@ class RuntimeComponentTests(unittest.TestCase):
             header.parent.mkdir(parents=True)
             header.write_text('#ifdef HAVE_ENDIAN_H\n#include <endian.h>\n#endif\n')
             env = dict(os.environ, MESA_SRC=str(root), GRAPHICS_WORK=str(root))
-            recipe = components.stage_nightly_zink_recipe(upstream, stage)
+            recipe = components.stage_nightly_graphics_recipe(upstream, stage, 'zink')
             subprocess.run(['bash', '-e', str(recipe)], env=env, check=True)
             patched = header.read_text()
             self.assertIn('#elif defined(HAVE_ENDIAN_H)\n#include <endian.h>', patched)
@@ -135,6 +135,27 @@ class RuntimeComponentTests(unittest.TestCase):
             result = subprocess.run(['bash', '-e', str(recipe)], env=env, text=True, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('Mesa Zink byte-order header changed', result.stderr)
+
+    def test_nightly_kosmickrisp_uses_the_mesa_pin_from_its_driver_recipe(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            driver = root / 'build/mesa-ios/build-kosmickrisp.sh'
+            driver.parent.mkdir(parents=True)
+            digest = 'f' * 64
+            driver.write_text('# Source: Mesa 26.3.1 (https://archive.mesa3d.org/mesa-26.3.1.tar.xz, sha256\n'
+                f'# {digest}), with\nSRC="${{KK_MESA_SRC:-$WORK/mesa-26.3.1}}"\n')
+            script = root / 'tools/build/prepare-graphics.sh'
+            script.parent.mkdir(parents=True)
+            script.write_text('R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"\n'
+                '    mesa 25.0.7 old_zink_pin\n'
+                '    mesa 26.2.4 bce5f7fbebb934373b86c999a064d52fb5065878dc57f287f95346648ec832e9\n')
+            recipe = components.stage_nightly_graphics_recipe(root, root, 'kosmickrisp').read_text()
+            self.assertIn(f'    mesa 26.3.1 {digest}\n', recipe)
+            self.assertIn('    mesa 25.0.7 old_zink_pin\n', recipe)
+            self.assertEqual(components.nightly_kosmickrisp_mesa(root), ('26.3.1', digest))
+            driver.write_text(driver.read_text().replace('$WORK/mesa-26.3.1', '$WORK/mesa-26.2.4'))
+            with self.assertRaisesRegex(ValueError, 'Missing matching Mesa version'):
+                components.nightly_kosmickrisp_mesa(root)
 
     def test_recipe_installer_cannot_consume_remaining_commands(self):
         with tempfile.TemporaryDirectory() as scratch:
