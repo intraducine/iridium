@@ -114,6 +114,9 @@ def contract(upstream):
                 key = hashlib.sha256(key.encode() + madeira_archive.ARCHIVE['sha256'].encode()
                                      + inspect.getsource(build_recipe).encode()
                                      + inspect.getsource(stage_nightly_windows_recipes).encode()).hexdigest()
+                if name == 'zink':
+                    key = hashlib.sha256(key.encode()
+                                         + inspect.getsource(stage_nightly_zink_recipe).encode()).hexdigest()
             return key
 
         module.input_key = input_key
@@ -281,6 +284,38 @@ def stage_nightly_windows_recipes(upstream, destination):
     return recipe
 
 
+def stage_nightly_zink_recipe(upstream, destination):
+    script = (upstream / 'tools/build/prepare-graphics.sh').read_text()
+    root = 'R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"'
+    zink = '        MESA_BUILD="$GRAPHICS_WORK/obj" bash "$R/build/mesa-ios/build.sh"'
+    if script.count(root) != 1 or script.count(zink) != 1:
+        raise ValueError('Madeira Zink recipe changed')
+    # Newer Flex requests POSIX headers in its generated C file. That hides
+    # Apple's byte-order names. Use Clang's target macros for this Mesa build.
+    script = script.replace(root, 'R=' + shlex.quote(str(upstream)))
+    script = script.replace(zink, r'''        python3 - "$MESA_SRC/src/util/u_endian.h" <<'PYTHON'
+from pathlib import Path
+import sys
+
+header = Path(sys.argv[1])
+source = header.read_text()
+original = '#ifdef HAVE_ENDIAN_H\n#include <endian.h>'
+apple = """#if defined(__APPLE__) && defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && defined(__ORDER_BIG_ENDIAN__)
+# define UTIL_ARCH_LITTLE_ENDIAN (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+# define UTIL_ARCH_BIG_ENDIAN (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#elif defined(HAVE_ENDIAN_H)
+#include <endian.h>"""
+if source.count(apple) != 1:
+    if source.count(original) != 1:
+        raise SystemExit('Mesa Zink byte-order header changed')
+    header.write_text(source.replace(original, apple))
+PYTHON
+''' + zink)
+    recipe = destination / 'zink.sh'
+    recipe.write_text(script)
+    return recipe
+
+
 def verify_nightly_x64_dlls(upstream):
     for name in NIGHTLY_ARM64EC_X64_DLLS:
         relative = 'app/Madeira/arm64ec-windows/' + name
@@ -330,6 +365,12 @@ def build_recipe(upstream, name, env):
             if script.count(entry) != 1: raise ValueError('Madeira runtime build entry changed')
             recipe = stage_nightly_windows_recipes(upstream, Path(folder))
             script = script.replace(entry, 'bash ' + shlex.quote(str(recipe)))
+        if name == 'zink' and madeira_archive.required(upstream):
+            command = 'bash "$ROOT/tools/build/prepare-graphics.sh"'
+            if script.count(command) != 1:
+                raise ValueError('Madeira graphics build entry changed')
+            recipe = stage_nightly_zink_recipe(upstream, Path(folder))
+            script = script.replace(command, 'bash ' + shlex.quote(str(recipe)))
         subprocess.run(['bash', '-c', script, '--', name], stdin=subprocess.DEVNULL, text=True,
                        cwd=upstream, env=env, check=True)
 

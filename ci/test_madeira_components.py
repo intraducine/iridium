@@ -107,6 +107,35 @@ class RuntimeComponentTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('Wine ARM64EC CRT helper exports changed', result.stderr)
 
+    def test_nightly_zink_recipe_sets_darwin_byte_order_before_build(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            upstream = root / 'Madeira'
+            stage = root / 'stage'
+            stage.mkdir()
+            graphics = upstream / 'tools/build/prepare-graphics.sh'
+            graphics.parent.mkdir(parents=True)
+            graphics.write_text('R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"\n'
+                '        MESA_BUILD="$GRAPHICS_WORK/obj" bash "$R/build/mesa-ios/build.sh"\n')
+            builder = upstream / 'build/mesa-ios/build.sh'
+            builder.parent.mkdir(parents=True)
+            builder.write_text('grep -Fq "# define UTIL_ARCH_LITTLE_ENDIAN (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)" '
+                '"$MESA_SRC/src/util/u_endian.h"\n')
+            header = root / 'src/util/u_endian.h'
+            header.parent.mkdir(parents=True)
+            header.write_text('#ifdef HAVE_ENDIAN_H\n#include <endian.h>\n#endif\n')
+            env = dict(os.environ, MESA_SRC=str(root), GRAPHICS_WORK=str(root))
+            recipe = components.stage_nightly_zink_recipe(upstream, stage)
+            subprocess.run(['bash', '-e', str(recipe)], env=env, check=True)
+            patched = header.read_text()
+            self.assertIn('#elif defined(HAVE_ENDIAN_H)\n#include <endian.h>', patched)
+            subprocess.run(['bash', '-e', str(recipe)], env=env, check=True)
+            self.assertEqual(header.read_text(), patched)
+            header.write_text('unexpected header\n')
+            result = subprocess.run(['bash', '-e', str(recipe)], env=env, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Mesa Zink byte-order header changed', result.stderr)
+
     def test_recipe_installer_cannot_consume_remaining_commands(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
