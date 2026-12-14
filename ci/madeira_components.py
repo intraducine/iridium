@@ -210,6 +210,22 @@ def stage_nightly_windows_recipes(upstream, destination):
         call = 'bash "$R/build/' + unit + '/build.sh"'
         if text.count(call) != 1: raise ValueError('Madeira Windows translator entry changed: ' + unit)
         text = text.replace(call, 'bash ' + shlex.quote(str(destination / (unit + '.sh'))))
+    driver = upstream / 'build/windows-runtime/targets.py'
+    source = driver.read_text()
+    driver_root = 'ROOT = Path(__file__).resolve().parents[2]'
+    custom = "CUSTOM = {'faultrep.dll', 'madeira_d3d12.dll',"
+    if source.count(driver_root) != 1 or source.count(custom) != 1:
+        raise ValueError('Madeira Windows PE target inventory changed')
+    source = source.replace(driver_root, 'ROOT = Path(' + repr(str(upstream)) + ')')
+    # This tracked file records how the D3D12 DLL was built. Keep it in
+    # the source and component receipt, and leave it out of Wine targets.
+    source = source.replace(custom, custom + " 'madeira_d3d12.dll.source',")
+    targets = destination / 'windows-targets.py'
+    targets.write_text(source)
+    driver_call = 'python3 "$R/build/windows-runtime/targets.py"'
+    if text.count(driver_call) != 3:
+        raise ValueError('Madeira Windows PE target entry points changed')
+    text = text.replace(driver_call, 'python3 ' + shlex.quote(str(targets)))
     recipe = destination / 'windows-runtime.sh'
     recipe.write_text(text)
     return recipe

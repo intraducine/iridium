@@ -15,6 +15,36 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RuntimeComponentTests(unittest.TestCase):
+    def test_nightly_windows_recipe_keeps_the_d3d12_source_note_out_of_wine_targets(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            upstream = root / 'Madeira'
+            stage = root / 'stage'
+            stage.mkdir()
+            prefix = 'R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"\n'
+            for unit in ('fex-arm64ec', 'fex-wow64'):
+                recipe = upstream / 'build' / unit / 'build.sh'
+                recipe.parent.mkdir(parents=True)
+                recipe.write_text(prefix + 'bash "$R/build/fex-patches/apply.sh"\n')
+            windows = upstream / 'build/windows-runtime'
+            windows.mkdir(parents=True)
+            (windows / 'build.sh').write_text(prefix +
+                'bash "$R/build/fex-arm64ec/build.sh"\n'
+                'bash "$R/build/fex-wow64/build.sh"\n'
+                'python3 "$R/build/windows-runtime/targets.py" arm64ec list\n'
+                'python3 "$R/build/windows-runtime/targets.py" aarch64 install\n'
+                'python3 "$R/build/windows-runtime/targets.py" closure\n')
+            driver = windows / 'targets.py'
+            driver.write_text('from pathlib import Path\n'
+                'ROOT = Path(__file__).resolve().parents[2]\n'
+                "CUSTOM = {'faultrep.dll', 'madeira_d3d12.dll',}\n"
+                'assert ROOT == Path(' + repr(str(upstream)) + ')\n'
+                'assert "madeira_d3d12.dll.source" in CUSTOM\n'
+                'assert "another.dll.source" not in CUSTOM\n')
+            before = driver.read_bytes()
+            subprocess.run(['bash', '-e', str(components.stage_nightly_windows_recipes(upstream, stage))], check=True)
+            self.assertEqual(driver.read_bytes(), before)
+
     def test_recipe_installer_cannot_consume_remaining_commands(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
