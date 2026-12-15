@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import madeira_components as components
+import madeira_windows_recipes
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -85,7 +86,7 @@ class RuntimeComponentTests(unittest.TestCase):
                 'assert select("arm64ec", [Path("crtdll.dll"), Path("kernelbase.dll")]) == ["kernelbase.dll"]\n'
                 'assert select("i386", [Path("crtdll.dll")]) == ["crtdll.dll"]\n')
             before = driver.read_bytes()
-            recipe = components.stage_nightly_windows_recipes(upstream, stage)
+            recipe = madeira_windows_recipes.stage_nightly_windows_recipes(upstream, stage)
             subprocess.run(['bash', '-euo', 'pipefail', str(recipe)], check=True)
             self.assertEqual(driver.read_bytes(), before)
             overlay = arm64ec / '.iridium-dxmt'
@@ -125,7 +126,7 @@ class RuntimeComponentTests(unittest.TestCase):
             header.parent.mkdir(parents=True)
             header.write_text('#ifdef HAVE_ENDIAN_H\n#include <endian.h>\n#endif\n')
             env = dict(os.environ, MESA_SRC=str(root), GRAPHICS_WORK=str(root))
-            recipe = components.stage_nightly_graphics_recipe(upstream, stage, 'zink')
+            recipe = madeira_windows_recipes.stage_nightly_graphics_recipe(upstream, stage, 'zink')
             subprocess.run(['bash', '-e', str(recipe)], env=env, check=True)
             patched = header.read_text()
             self.assertIn('#elif defined(HAVE_ENDIAN_H)\n#include <endian.h>', patched)
@@ -149,13 +150,13 @@ class RuntimeComponentTests(unittest.TestCase):
             script.write_text('R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"\n'
                 '    mesa 25.0.7 old_zink_pin\n'
                 '    mesa 26.2.4 bce5f7fbebb934373b86c999a064d52fb5065878dc57f287f95346648ec832e9\n')
-            recipe = components.stage_nightly_graphics_recipe(root, root, 'kosmickrisp').read_text()
+            recipe = madeira_windows_recipes.stage_nightly_graphics_recipe(root, root, 'kosmickrisp').read_text()
             self.assertIn(f'    mesa 26.3.1 {digest}\n', recipe)
             self.assertIn('    mesa 25.0.7 old_zink_pin\n', recipe)
-            self.assertEqual(components.nightly_kosmickrisp_mesa(root), ('26.3.1', digest))
+            self.assertEqual(madeira_windows_recipes.nightly_kosmickrisp_mesa(root), ('26.3.1', digest))
             driver.write_text(driver.read_text().replace('$WORK/mesa-26.3.1', '$WORK/mesa-26.2.4'))
             with self.assertRaisesRegex(ValueError, 'Missing matching Mesa version'):
-                components.nightly_kosmickrisp_mesa(root)
+                madeira_windows_recipes.nightly_kosmickrisp_mesa(root)
 
     def test_recipe_installer_cannot_consume_remaining_commands(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -168,10 +169,10 @@ class RuntimeComponentTests(unittest.TestCase):
             brew.write_text('#!/bin/sh\ncase "$1" in\nlist) exit 1;;\ninstall) cat >/dev/null;;\n--prefix) printf /fixture;;\nesac\n')
             brew.chmod(0o755)
             env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'])
-            components.build_recipe(root, 'kosmickrisp', env)
+            madeira_windows_recipes.build_recipe(root, 'kosmickrisp', env)
             self.assertEqual((root / 'completed').read_text(), 'kosmickrisp')
             with self.assertRaises(subprocess.CalledProcessError):
-                components.build_recipe(root, 'kosmickrisp', dict(env, RECIPE_RESULT='7'))
+                madeira_windows_recipes.build_recipe(root, 'kosmickrisp', dict(env, RECIPE_RESULT='7'))
 
     def fixture(self, root):
         contract = root / 'tools/build'; contract.mkdir(parents=True)

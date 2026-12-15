@@ -13,7 +13,7 @@ import tempfile
 import ppsspp_atlas_resources as atlas
 import madeira_app
 import madeira_archive
-import madeira_components
+import madeira_windows_recipes
 import madeira_openal
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -196,7 +196,7 @@ def collect_graphics_sources(stage, revisions):
     mesa_recipe = (build.UPSTREAM / 'build/mesa-d3d12/build.sh').read_text()
     d3d12_mesa = variable(mesa_recipe, 'MESA_VERSION')
     d3d12_digest = variable(mesa_recipe, 'MESA_SHA256')
-    kk_mesa, kk_digest = (madeira_components.nightly_kosmickrisp_mesa(build.UPSTREAM)
+    kk_mesa, kk_digest = (madeira_windows_recipes.nightly_kosmickrisp_mesa(build.UPSTREAM)
                          if madeira_archive.required(build.UPSTREAM) else (d3d12_mesa, d3d12_digest))
     archives = [graphics / 'mesa-25.0.7.tar.xz', graphics / f'mesa-{kk_mesa}.tar.xz', cache / f'mesa-{d3d12_mesa}.tar.xz',
         cache / 'dxc_2026_09_29.zip', cache / 'zlib-1.3.1.tar.gz', cache / 'zlib_1.3.1-1_patch.zip']

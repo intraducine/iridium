@@ -95,6 +95,47 @@ class CompiledComponentsTests(unittest.TestCase):
             with self.subTest(old=old, current=current), self.assertRaisesRegex(ValueError, 'Changed producer input'):
                 compatible(old, current)
 
+    def test_windows_recipe_changes_only_invalidate_windows_compilation(self):
+        path = 'ci/madeira_windows_recipes.py'
+        workflow = (components.ROOT / reuse.WORKFLOW).read_text()
+        pins = (components.ROOT / 'UPSTREAM-SOURCES.json').read_text()
+
+        def git(_root, command, ref, *args):
+            if command == 'ls-tree':
+                return (ref if args[-1] == path else 'shared input') if args else ''
+            return pins if ref.endswith(':UPSTREAM-SOURCES.json') else workflow
+
+        with patch.object(reuse.linux, 'fetch_revision'), patch.object(reuse, 'git', side_effect=git):
+            reuse.compatible(Path('.'), 'previous', 'madeira-native')
+            with self.assertRaisesRegex(ValueError, 'Changed producer input: ' + path):
+                reuse.compatible(Path('.'), 'previous', 'madeira-windows')
+
+    def test_native_recipe_split_requires_both_reviewed_compiler_pairs(self):
+        workflow = (components.ROOT / reuse.WORKFLOW).read_text()
+        pins = (components.ROOT / 'UPSTREAM-SOURCES.json').read_text()
+        split = reuse.MADEIRA_NATIVE_RECIPE_SPLIT
+        edited = None
+
+        def git(_root, command, ref, *args):
+            if command == 'ls-tree':
+                name = args[-1]
+                if name in split:
+                    blob = split[name][ref == 'HEAD']
+                    mode = '100755' if (name, ref) == edited else '100644'
+                    return f'{mode} blob {blob}\t{name}'
+                return 'other input'
+            return pins if ref.endswith(':UPSTREAM-SOURCES.json') else workflow
+
+        with patch.object(reuse.linux, 'fetch_revision'), patch.object(reuse, 'git', side_effect=git):
+            reuse.compatible(Path('.'), 'previous', 'madeira-native')
+            with self.assertRaisesRegex(ValueError, 'Changed producer input'):
+                reuse.compatible(Path('.'), 'previous', 'madeira-windows')
+            for name in split:
+                for ref in ('previous', 'HEAD'):
+                    edited = (name, ref)
+                    with self.subTest(edited=edited), self.assertRaisesRegex(ValueError, 'Changed producer input'):
+                        reuse.compatible(Path('.'), 'previous', 'madeira-native')
+
     def test_uploaded_transfers_are_removed_without_touching_runtime(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

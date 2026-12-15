@@ -43,7 +43,7 @@ COMPONENT_INPUTS = {
                        'iridium/apps/ios/RuntimeBridge/IRAudioVolume.h'),
     'madeira-windows': ('vendor/Madeira', 'ci/madeira-frontend.py', 'ci/madeira_archive.py', 'ci/madeira_managed_patches.py', 'ci/madeira_components.py', 'ci/runtime-inputs.json',
                         'ci/local_build_tools.py', 'ci/fetch-runtime-inputs.py',
-                        'ci/build-madeira-windows.py', 'ci/free-build-space.py'),
+                        'ci/madeira_windows_recipes.py', 'ci/build-madeira-windows.py', 'ci/free-build-space.py'),
     # App UI, docs, and tools are not inputs to the native compiler recipes.
     # Track Madeira's compiler trees rather than its entire repository.
     # Both XcodeGen specs configure the later app build, not these libraries.
@@ -97,6 +97,13 @@ MADEIRA_COMPILER_SPLIT = (
     '100644 blob a5d03b979a2e439fcfc6e0df4c1688f50bb7b476	ci/madeira-frontend.py',
     '100644 blob 53536965c2c3e87e6ba05df5fe549964b2eb0814	ci/madeira-frontend.py',
 )
+
+# Only this reviewed split can use native receipts from the mixed recipe.
+# A later edit to either shared compiler file follows exact-input comparison.
+MADEIRA_NATIVE_RECIPE_SPLIT = {
+    'ci/madeira-frontend.py': ('d2036ac2a025e2959a77c8a9408a748b7ce56d7e', 'd7d9063a33f1c678f7b3036703743f16f07c7c01'),
+    'ci/madeira_components.py': ('c715fc1370dcc9f15281f0bdb72b319f8e5d75fd', '2d3462046df2e90859a40f5f33d03c0fccd8334a'),
+}
 
 SPEC = importlib.util.spec_from_file_location('linux_reuse', ROOT / 'ci/verify-linux-reuse.py')
 linux = importlib.util.module_from_spec(SPEC)
@@ -221,6 +228,11 @@ def compatible(root, revision, stage):
                 and (old, current) == MADEIRA_COMPILER_SPLIT):
             continue
         if old != current:
+            if stage == 'madeira-native' and path in MADEIRA_NATIVE_RECIPE_SPLIT and all(
+                    git(root, 'ls-tree', ref, '--', name) == f'100644 blob {blob}\t{name}'
+                    for name, blobs in MADEIRA_NATIVE_RECIPE_SPLIT.items()
+                    for ref, blob in zip((revision, 'HEAD'), blobs)):
+                continue
             raise ValueError('Changed producer input: ' + path)
     if producer_job(git(root, 'show', revision + ':' + WORKFLOW), stage) != producer_job(git(root, 'show', 'HEAD:' + WORKFLOW), stage):
         raise ValueError('Changed producer workflow: ' + stage)

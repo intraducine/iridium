@@ -117,6 +117,8 @@ def compiler_identity():
 
 def windows():
     """Build the untracked i386 farm using Madeira's original recipe."""
+    from madeira_windows_recipes import trim_windows_symbols, windows_symbol_recipe
+
     verify_pin()
     madeira_components.build(UPSTREAM, compiler_identity())
     recipe = UPSTREAM / 'build/wine-i386/build.sh'
@@ -124,7 +126,7 @@ def windows():
     key = hashlib.sha256(REVISION.encode() + inspect.getsource(windows).encode()
                          + inspect.getsource(run_checked_recipe).encode() + recipe.read_bytes()
                          + compiler_identity().encode()
-                         + madeira_components.windows_symbol_recipe()
+                         + windows_symbol_recipe()
                          + subprocess.check_output([str(UPSTREAM / 'toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/i686-w64-mingw32-clang'), '--version'])).hexdigest()
     def digest(path):
         with path.open('rb') as stream: return hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -144,7 +146,7 @@ def windows():
     outputs = sorted(path for path in (UPSTREAM / 'app/Madeira/i386-windows').glob('*')
                      if path.is_file() and not path.name.startswith('.'))
     if not outputs: raise ValueError('Madeira built no i386 runtime files')
-    madeira_components.trim_windows_symbols(UPSTREAM, outputs)
+    trim_windows_symbols(UPSTREAM, outputs)
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.write_text(json.dumps(dict(key=key, completed=time.time(),
                                     outputs={str(path.relative_to(UPSTREAM)): digest(path) for path in outputs}), indent=2) + '\n')
@@ -583,6 +585,17 @@ def native_record_issues(saved, inputs, upstream):
     if not isinstance(saved, dict): return ['invalid_record: expected an object']
     if saved.get('schema') != 2 or isinstance(saved.get('schema'), bool) or saved.get('state') != 'complete':
         issues.append('incomplete_record: schema=' + repr(saved.get('schema')) + ' state=' + repr(saved.get('state')))
+    saved_inputs = saved.get('inputs')
+    if isinstance(saved_inputs, dict) and isinstance(saved_inputs.get('files'), dict):
+        name = 'ci/madeira_components.py'
+        prior = saved_inputs['files'].get(name)
+        current = inputs.get('files', {}).get(name)
+        # The exact Windows recipe extraction preserves the native compiler.
+        # Compare a legacy receipt against its original digest and complete key.
+        if (prior, current) == (
+                '5c635caa38f1b7201c7da6bf1ce77ad00bd7c8e0fc3bb60fc39bb2293a1710e8',
+                '197332a0297d45d7db4e96b469fe8f752f6b3d0d90a08d36b5484838961f7a0b'):
+            inputs = dict(inputs, files={**inputs['files'], name: prior})
     if saved.get('key') != native_key(inputs):
         issues.append('key_mismatch saved=' + repr(saved.get('key')) + ' current=' + native_key(inputs))
     def compare(old, new, label):

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import madeira_components
+import madeira_windows_recipes
 import phase3_app
 
 
@@ -34,19 +34,19 @@ class PackageSizeTests(unittest.TestCase):
         original = bytes(data)
         clean = original[:fields] + bytes(8) + original[fields + 8:symbols]
 
-        with patch.object(madeira_components.subprocess, 'run') as run:
+        with patch.object(madeira_windows_recipes.subprocess, 'run') as run:
             run.return_value = subprocess.CompletedProcess([], 0, stdout=clean)
-            self.assertEqual(madeira_components.strip_pe_symbols(original, 'objcopy'), clean)
+            self.assertEqual(madeira_windows_recipes.strip_pe_symbols(original, 'objcopy'), clean)
             run.assert_called_once_with(['objcopy', '--strip-all', '-', '-'], input=original, capture_output=True)
             for candidate in (clean[:-1] + b'\0', clean[:-1], clean[:fields] + original[fields:fields + 8] + clean[fields + 8:]):
                 run.return_value.stdout = candidate
-                self.assertIs(madeira_components.strip_pe_symbols(original, 'objcopy'), original)
+                self.assertIs(madeira_windows_recipes.strip_pe_symbols(original, 'objcopy'), original)
 
             run.reset_mock()
             data[pe + 24 + 112 + 4 * 8] = 1
             long_name = original[:section] + b'/' + original[section + 1:]
             for unsupported in (bytes(data), original + b'overlay', long_name):
-                self.assertIs(madeira_components.strip_pe_symbols(unsupported, 'objcopy'), unsupported)
+                self.assertIs(madeira_windows_recipes.strip_pe_symbols(unsupported, 'objcopy'), unsupported)
             run.assert_not_called()
 
     def test_dolphin_resources_are_staged_and_audited_once_at_bundle_root(self):

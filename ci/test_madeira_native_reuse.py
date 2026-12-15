@@ -80,6 +80,31 @@ def source_fixture():
 
 
 class NativeReuseTests(unittest.TestCase):
+    def test_native_recipe_split_retains_legacy_receipt_and_output_checks(self):
+        name = 'ci/madeira_components.py'
+        before = fixture_inputs()
+        before['files'][name] = '5c635caa38f1b7201c7da6bf1ce77ad00bd7c8e0fc3bb60fc39bb2293a1710e8'
+        after = copy.deepcopy(before)
+        after['files'][name] = '197332a0297d45d7db4e96b469fe8f752f6b3d0d90a08d36b5484838961f7a0b'
+        with tempfile.TemporaryDirectory() as folder:
+            upstream = Path(folder)
+            record = fixture_record(upstream, before)
+            self.assertEqual(build.native_record_issues(record, after, upstream), [])
+
+            changed = copy.deepcopy(after)
+            changed['files'][name] = 'a' * 64
+            self.assertTrue(any('input_mismatch:inputs.files.' + name in issue
+                                for issue in build.native_record_issues(record, changed, upstream)))
+            changed = copy.deepcopy(after)
+            changed['revision'] = 'f' * 40
+            self.assertTrue(any('input_mismatch:inputs.revision' in issue
+                                for issue in build.native_record_issues(record, changed, upstream)))
+            record['key'] = build.native_key(after)
+            (upstream / 'app/Madeira/libswresample.a').write_bytes(b'changed output')
+            issues = build.native_record_issues(record, after, upstream)
+            self.assertTrue(any(issue.startswith('key_mismatch') for issue in issues))
+            self.assertTrue(any(issue.startswith('changed_output:app/Madeira/libswresample.a') for issue in issues))
+
     def test_console_pin_edits_keep_local_native_checkpoint_and_own_inputs_invalidate_it(self):
         with source_fixture() as (root, upstream):
             manifest = root / 'UPSTREAM-SOURCES.json'
