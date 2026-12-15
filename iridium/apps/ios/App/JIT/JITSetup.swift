@@ -326,7 +326,17 @@ final class JITCoordinator: ObservableObject {
             completion(.success(())); return
         }
 
-        guard MadeiraBuiltInJIT.isAvailable else {
+        let hostJIT = JITInstallation.usesHostJIT
+        if hostJIT {
+            guard SigningStatus.current.debugged else {
+                fail("Turn on Launch with JIT in LiveContainer. Connect LocalDevVPN and reopen Iridium.")
+                return
+            }
+            guard !isDebuggerAttached() else {
+                fail("Wait for StikDebug to disconnect, then try Enable JIT again.")
+                return
+            }
+        } else if !MadeiraBuiltInJIT.isAvailable {
             fail(MadeiraBuiltInJIT.unavailableReason ?? "Built-in JIT is unavailable.")
             return
         }
@@ -335,7 +345,7 @@ final class JITCoordinator: ObservableObject {
         let prepareConsole = needConsole && !consolePrepared
         let verify: (Bool, Bool) -> Void = { windowsAllocated, consoleAllocated in
             self.busy = true
-            self.status = "Verifying JIT with the helper disconnected…"
+            self.status = "Checking JIT memory…"
             DispatchQueue.global(qos: .userInitiated).async {
                 let canVerify = windowsAllocated && consoleAllocated
                 let windowsVerified = canVerify && (!needWindows || IridiumMadeiraRuntime.verifyJITMemory())
@@ -381,7 +391,7 @@ final class JITCoordinator: ObservableObject {
             }
         }
 
-        // A transient failure can reuse intact views. Rejected regions need the owned helper.
+        // A transient failure can reuse intact views. Rebuild only rejected regions.
         if !prepareWindows && !prepareConsole {
             guard !isDebuggerAttached() else {
                 fail("Disconnect the debugger, then try Enable JIT again."); return
@@ -391,6 +401,50 @@ final class JITCoordinator: ObservableObject {
             return
         }
 
+        let allocate = {
+            self.memoryPreparationInProgress = true; self.busy = true
+            if prepareConsole { self.consoleMemoryVerified = false }
+            self.status = repairing ? "Repairing shared JIT memory…" : "Preparing shared JIT memory…"
+            RuntimePerformanceDiagnostics.shared.record("jit-\(target.name)-prepare")
+            let started = ProcessInfo.processInfo.systemUptime
+            DispatchQueue.global(qos: .userInitiated).async {
+                let authorized = {
+                    hostJIT ? SigningStatus.current.debugged && !isDebuggerAttached() : isDebuggerAttached()
+                }
+                let windowsAllocated = !prepareWindows || (authorized() && IridiumMadeiraRuntime.prepareJITMemory())
+                let consoleAllocated = !prepareConsole || (windowsAllocated && authorized() &&
+                    (hostJIT ? ir_jit_memory_prepare_sized(ir_jit_prepare_host_region, consoleBytes)
+                             : ir_jit_memory_prepare_sized(ir_jit_prepare_region, consoleBytes)))
+                DispatchQueue.main.async {
+                    let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                    LogStore.shared.log("[jit-memory] target=\(target.name) ms=\(elapsed) windows=\(windowsAllocated) console=\(consoleAllocated)")
+                    if hostJIT {
+                        guard !isDebuggerAttached() && SigningStatus.current.debugged else {
+                            self.memoryPreparationInProgress = false; self.busy = false
+                            fail("Reopen Iridium with Launch with JIT in LiveContainer.")
+                            return
+                        }
+                        verify(windowsAllocated, consoleAllocated)
+                        return
+                    }
+                    self.busy = false
+                    self.releaseAttachedDebugger { clean in
+                        guard clean else {
+                            RuntimePerformanceDiagnostics.shared.record("jit-\(target.name)-failed")
+                            self.memoryPreparationInProgress = false; self.memoryCleanupFailed = true
+                            fail("The JIT helper did not close. Close and reopen Iridium, then enable JIT before going offline.")
+                            return
+                        }
+                        verify(windowsAllocated, consoleAllocated)
+                    }
+                }
+            }
+        }
+
+        if hostJIT {
+            allocate()
+            return
+        }
         RuntimePerformanceDiagnostics.shared.record("jit-\(target.name)-attach")
         enable(requiresAttachedDebugger: true, builtInOnly: true) { result in
             guard case .success = result else {
@@ -404,30 +458,7 @@ final class JITCoordinator: ObservableObject {
                     : "Disconnect the external debugger, then use Enable JIT with the built-in helper.")
                 return
             }
-            self.memoryPreparationInProgress = true; self.busy = true
-            if prepareConsole { self.consoleMemoryVerified = false }
-            self.status = repairing ? "Repairing shared JIT memory…" : "Preparing shared JIT memory…"
-            RuntimePerformanceDiagnostics.shared.record("jit-\(target.name)-prepare")
-            let started = ProcessInfo.processInfo.systemUptime
-            DispatchQueue.global(qos: .userInitiated).async {
-                let windowsAllocated = !prepareWindows || (isDebuggerAttached() && IridiumMadeiraRuntime.prepareJITMemory())
-                let consoleAllocated = !prepareConsole ||
-                    (windowsAllocated && isDebuggerAttached() && ir_jit_memory_prepare_sized(ir_jit_prepare_region, consoleBytes))
-                DispatchQueue.main.async {
-                    let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
-                    LogStore.shared.log("[jit-memory] target=\(target.name) ms=\(elapsed) windows=\(windowsAllocated) console=\(consoleAllocated)")
-                    self.busy = false
-                    self.releaseAttachedDebugger { clean in
-                        guard clean else {
-                            RuntimePerformanceDiagnostics.shared.record("jit-\(target.name)-failed")
-                            self.memoryPreparationInProgress = false; self.memoryCleanupFailed = true
-                            fail("The JIT helper did not close. Close and reopen Iridium, then enable JIT before going offline.")
-                            return
-                        }
-                        verify(windowsAllocated, consoleAllocated)
-                    }
-                }
-            }
+            allocate()
         }
     }
 
@@ -938,6 +969,15 @@ struct JITSettingsSection: View {
 enum JITInstallation: String {
     case standalone, liveContainer
 
+    func usesHostJIT(on majorVersion: Int) -> Bool {
+        self == .liveContainer && majorVersion == 18
+    }
+
+    // UI hints can be overridden. Only the actual host can grant JIT.
+    static var usesHostJIT: Bool {
+        detected().usesHostJIT(on: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
+    }
+
     var title: String { self == .liveContainer ? "LiveContainer" : "Standalone" }
 
     static func detected(
@@ -1071,7 +1111,10 @@ struct JITSetupContent: View {
         JITSetupGroup("Set up LiveContainer", inline: inline) {
             Text("1. In LiveContainer Settings → JIT, choose StikDebug. Import this device’s pairing file in StikDebug.")
                 .font(.subheadline)
-            if let script = Bundle.main.url(forResource: "madeira-jit", withExtension: "js") {
+            if installation.usesHostJIT(on: ProcessInfo.processInfo.operatingSystemVersion.majorVersion) {
+                Text("2. In LiveContainer, hold Iridium, open Settings and turn on Launch with JIT. iOS 18 needs no script.")
+                    .font(.subheadline)
+            } else if let script = Bundle.main.url(forResource: "madeira-jit", withExtension: "js") {
                 SetupControllerShare(title: "Save JIT Script", url: script, id: "jit.script", order: 30)
                     .modifier(IridiumFloatingActionStyle(enabled: inline))
                     .disabled(coordinator.busy || pairing.active)

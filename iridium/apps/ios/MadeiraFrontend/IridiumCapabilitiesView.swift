@@ -14,7 +14,7 @@ struct IridiumCapabilitiesView: View {
                 LabeledContent("Offline JIT", value: coordinator.offlineMemoryReady ? "Ready" : "Needs setup")
                 Button("JIT Setup", systemImage: "bolt") { showingJITSetup = true }
                     .disabled(coordinator.busy)
-                if MadeiraBuiltInJIT.isAvailable && !coordinator.offlineMemoryReady {
+                if (MadeiraBuiltInJIT.isAvailable || JITInstallation.usesHostJIT) && !coordinator.offlineMemoryReady {
                     Button("Enable JIT", action: enableJIT).disabled(coordinator.busy)
                 }
                 if coordinator.busy && coordinator.error == nil { IridiumJITProgress(status: coordinator.status) }
@@ -25,8 +25,12 @@ struct IridiumCapabilitiesView: View {
                     }
                 }
             } header: { Text("JIT") } footer: {
-                Text(MadeiraBuiltInJIT.unavailableReason ??
-                     "Enable JIT before going offline. Prepared memory lasts until the app closes.")
+                if JITInstallation.usesHostJIT {
+                    Text("Launch Iridium with JIT in LiveContainer, then enable JIT here before going offline.")
+                } else {
+                    Text(MadeiraBuiltInJIT.unavailableReason ??
+                         "Enable JIT before going offline. Prepared memory lasts until the app closes.")
+                }
             }
             #if !targetEnvironment(simulator)
             Section {
@@ -48,8 +52,10 @@ struct IridiumCapabilitiesView: View {
 
     private func enableJIT() {
         guard !coordinator.busy else { return }
-        if !coordinator.offlineMemoryReady,
-           !MadeiraBuiltInJIT.isAvailable || !JITPairingFileStore.isImported {
+        let canPrepare = JITInstallation.usesHostJIT
+            ? SigningStatus.current.debugged
+            : MadeiraBuiltInJIT.isAvailable && JITPairingFileStore.isImported
+        if !coordinator.offlineMemoryReady && !canPrepare {
             showingJITSetup = true
             return
         }

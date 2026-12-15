@@ -49,6 +49,19 @@ static void *prepare_request(void *address, size_t bytes, unsigned command) {
     return NULL;
 #endif
 }
+// iOS 18 LiveContainer grants JIT before launch. There is no script to
+// answer a breakpoint. Never replace a caller-owned mapping or request RWX.
+void *ir_jit_prepare_host_region(void *address, size_t bytes) {
+    if (!bytes || bytes > POOL_BYTES || bytes % PAGE_BYTES) return NULL;
+    if (!address) {
+        void *rx = mmap(NULL, bytes, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+        return rx == MAP_FAILED ? NULL : rx;
+    }
+    if ((uintptr_t)address % PAGE_BYTES || bytes > UINTPTR_MAX - (uintptr_t)address) return NULL;
+    return vm_protect(mach_task_self(), (vm_address_t)address, bytes, false,
+                      VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS ? address : NULL;
+}
+
 void *ir_jit_prepare_region(void *address, size_t bytes) {
     const size_t chunk = 2 * 1024 * 1024;
     if (!bytes || bytes > POOL_BYTES || bytes % PAGE_BYTES) return NULL;
@@ -210,6 +223,22 @@ bool ir_jit_memory_intersects(const void *address, size_t bytes) {
     return overlaps;
 }
 
+// A remap shares storage, but the helper prepared only the original
+// executable address. Prepare the final view before the helper disconnects.
+static bool prepare_mirror(const IRJITWindowsRegion *r, vm_address_t rx, vm_address_t rw,
+                           void *(*prepare)(void *, size_t)) {
+    return alias(r->rw, rx, r->bytes, VM_PROT_READ | VM_PROT_EXECUTE) &&
+           alias(r->rw, rw, r->bytes, VM_PROT_READ | VM_PROT_WRITE) &&
+           prepare((void *)rx, r->bytes) == (void *)rx;
+}
+
+static bool prepare_extension(vm_address_t rx, vm_address_t rw, size_t bytes,
+                              void *(*prepare)(void *, size_t)) {
+    return vm_protect(mach_task_self(), rx, bytes, false, VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS &&
+           prepare((void *)rx, bytes) == (void *)rx &&
+           alias((void *)rx, rw, bytes, VM_PROT_READ | VM_PROT_WRITE);
+}
+
 // Called only while preparing, with the allocator lock released. Never move a
 // Windows region or overwrite a page that has been handed to a runtime.
 static bool repair_region(void *(*prepare)(void *, size_t)) {
@@ -219,8 +248,7 @@ static bool repair_region(void *(*prepare)(void *, size_t)) {
     if (repair_start >= windows_bytes) {
         // Prepare the final executable view directly on retry. Derive its
         // writable view from that same mapping before the helper detaches.
-        return prepare((void *)rx, length) == (void *)rx &&
-               alias((void *)rx, rw, length, VM_PROT_READ | VM_PROT_WRITE);
+        return prepare_extension(rx, rw, length, prepare);
     }
     size_t offset = 0;
     for (size_t i = 0; i < windows_count; ++i) {
@@ -230,8 +258,7 @@ static bool repair_region(void *(*prepare)(void *, size_t)) {
                 (prepare(r->rx, length) != r->rx ||
                  !alias(r->rx, (vm_address_t)r->rw, length, VM_PROT_READ | VM_PROT_WRITE))) return false;
             if (!prepared_bytes) return true;
-            return alias(r->rx, rx, length, VM_PROT_READ | VM_PROT_EXECUTE) &&
-                   alias(r->rw, rw, length, VM_PROT_READ | VM_PROT_WRITE);
+            return prepare_mirror(r, rx, rw, prepare);
         }
         offset += r->bytes;
     }
@@ -281,8 +308,7 @@ bool ir_jit_memory_prepare_sized(void *(*prepare)(void *, size_t), size_t bytes)
     if (!existing) {
         for (size_t i = 0; ready && i < windows_count; ++i) {
             const IRJITWindowsRegion *r = windows_regions + i;
-            ready = alias(r->rx, rx + cursor, r->bytes, VM_PROT_READ | VM_PROT_EXECUTE) &&
-                    alias(r->rw, rw + cursor, r->bytes, VM_PROT_READ | VM_PROT_WRITE);
+            ready = prepare_mirror(r, rx + cursor, rw + cursor, prepare);
             cursor += r->bytes;
         }
     }
@@ -290,16 +316,7 @@ bool ir_jit_memory_prepare_sized(void *(*prepare)(void *, size_t), size_t bytes)
     if (ready && cursor < bytes) {
         size_t added = bytes - cursor;
         // The helper must not stop the app while the allocator lock is held.
-        void *backing = prepare(NULL, added);
-        task_vm_info_data_t map = {0};
-        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-        bool valid = backing && backing != MAP_FAILED && !((uintptr_t)backing & (PAGE_BYTES - 1)) &&
-            task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&map, &count) == KERN_SUCCESS &&
-            (uintptr_t)backing >= map.min_address && (uintptr_t)backing < map.max_address &&
-            added <= map.max_address - (uintptr_t)backing;
-        ready = valid && alias(backing, rx + cursor, added, VM_PROT_READ | VM_PROT_EXECUTE) &&
-                         alias((void *)(rx + cursor), rw + cursor, added, VM_PROT_READ | VM_PROT_WRITE);
-        if (valid) vm_deallocate(mach_task_self(), (vm_address_t)backing, added);
+        ready = prepare_extension(rx + cursor, rw + cursor, added, prepare);
     }
 
     if (!ready && !existing) {
@@ -320,11 +337,15 @@ bool ir_jit_memory_prepare_sized(void *(*prepare)(void *, size_t), size_t bytes)
     pthread_mutex_unlock(&mutex);
     return ready;
 }
-static bool verify_region(size_t start, size_t end, bool (*probe)(void *, void *)) {
+static bool verify_region(size_t start, size_t end, void *windows_rx, bool (*probe)(void *, void *)) {
     for (size_t i = start / PAGE_BYTES; i < end / PAGE_BYTES; ++i) {
         if (leases[i] || windows_pages[i]) continue;
         size_t offset = i * PAGE_BYTES;
-        if (probe((char *)read_view + offset, (char *)write_view + offset)) return true;
+        void *rw = (char *)write_view + offset;
+        bool shared = probe((char *)read_view + offset, rw);
+        if (shared && (!windows_rx || probe((char *)windows_rx + (offset - start), rw))) return true;
+        fprintf(stderr, "[JIT memory] failed view=%s offset=%zu\n",
+                !windows_rx ? "extension" : shared ? "windows" : "mirror", offset);
         if (probe == ir_jit_verify_aliases && ir_jit_verification_blocked()) return false;
         repair_start = start;
         repair_end = end;
@@ -348,11 +369,11 @@ bool ir_jit_memory_verify(bool (*probe)(void *, void *)) {
         size_t offset = 0;
         for (size_t i = 0; ready && i < windows_count; ++i) {
             size_t end = offset + windows_regions[i].bytes;
-            if (end > verified_bytes) ready = verify_region(offset, end, probe);
+            if (end > verified_bytes) ready = verify_region(offset, end, windows_regions[i].rx, probe);
             offset = end;
         }
         if (offset < verified_bytes) offset = verified_bytes;
-        if (ready && offset < prepared_bytes) ready = verify_region(offset, prepared_bytes, probe);
+        if (ready && offset < prepared_bytes) ready = verify_region(offset, prepared_bytes, NULL, probe);
         if (ready) verified_bytes = prepared_bytes;
     }
     pthread_mutex_unlock(&mutex);

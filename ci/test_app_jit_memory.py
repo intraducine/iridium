@@ -31,9 +31,14 @@ class AppJITMemoryTests(unittest.TestCase):
 extern "C" bool ir_phase3_core_prepare_memory(const IRJITMemoryAPI *);
 DOLPHIN_ADAPTER
 static unsigned preparations;
+static void *prepared[6];
 static size_t lastPrepared;
 static void *prepare(void *p, size_t bytes) {
-    assert(!p); ++preparations; lastPrepared = bytes;
+    ++preparations; lastPrepared = bytes;
+    if (p) {
+        if (preparations <= 6) prepared[preparations - 1] = p;
+        return ir_jit_prepare_host_region(p, bytes);
+    }
     void *rx = mmap((void *)0x7000000000ULL, bytes, PROT_READ | PROT_EXEC, MAP_ANON | MAP_PRIVATE, -1, 0);
     assert((uintptr_t)rx >= (1ULL << 36)); // Same high placement observed on the phone.
     return rx;
@@ -46,6 +51,10 @@ static void emit(void *rx, void *rw, unsigned value) {
 }
 static void shared() {
     const size_t page = getpagesize();
+    assert(!ir_jit_prepare_host_region(nullptr, page - 1));
+    assert(!ir_jit_prepare_host_region((void *)1, page));
+    void *host = ir_jit_prepare_host_region(nullptr, page);
+    assert(host && !munmap(host, page));
     IRJITWindowsRegion region[2];
     for (auto &r : region) {
         r.bytes = 4 * page;
@@ -60,8 +69,11 @@ static void shared() {
     }
     assert(ir_jit_memory_register_windows(region, 2));
     const size_t service = 16 * 1024 * 1024;
-    assert(ir_jit_memory_prepare_sized(prepare, 8 * page) && preparations == 3 && lastPrepared == service);
-    assert(ir_jit_memory_prepare_sized(prepare, service + 12 * page) && preparations == 4 && lastPrepared == 4 * page);
+    assert(ir_jit_memory_prepare_sized(prepare, 8 * page) && preparations == 5 && lastPrepared == service);
+    assert(prepared[2] && prepared[3] == (char *)prepared[2] + region[0].bytes);
+    assert(prepared[4] == (char *)prepared[2] + 8 * page);
+    assert(ir_jit_memory_prepare_sized(prepare, service + 12 * page) && preparations == 6 && lastPrepared == 4 * page);
+    assert(prepared[5] == (char *)prepared[4] + service);
     // An incompatible signal handler must not trigger a remap.
     struct sigaction legacy{}, previous{};
     legacy.sa_handler = [](int) {};
@@ -79,7 +91,7 @@ static void shared() {
     assert(ir_jit_memory_needs_repair() && !ir_jit_memory_has_capacity(8 * page));
     assert(!ir_jit_memory_ready() && !ir_jit_memory_verified());
     assert(!ir_jit_windows_claim(region[1].rx, page, true));
-    assert(ir_jit_memory_prepare_sized(prepare, 8 * page) && preparations == 4);
+    assert(ir_jit_memory_prepare_sized(prepare, 8 * page) && preparations == 7);
     // A failed Windows source needs fresh preparation at its original address.
     assert(!mprotect(region[1].rw, page, PROT_NONE));
     assert(!ir_jit_verify_aliases(region[1].rx, region[1].rw));
@@ -88,20 +100,23 @@ static void shared() {
     assert(ir_jit_memory_needs_repair() && !ir_jit_verify_console_memory());
     static void *expected;
     static size_t length;
+    static void *next;
+    next = prepared[3];
     expected = region[1].rx;
     length = region[1].bytes;
     auto retry = [](void *address, size_t bytes) -> void * {
         assert(address == expected && bytes == length);
         assert(ir_jit_memory_needs_repair() && !ir_jit_memory_verified());
         assert(!ir_jit_memory_prepare_sized(prepare, bytes));
-        expected = nullptr;
+        expected = next;
+        next = nullptr;
         return address;
     };
     assert(ir_jit_memory_prepare_sized(retry, 8 * page) && !expected);
     // Reject just the extension, never rewrite the verified Windows addresses.
     static unsigned seen;
     assert(!ir_jit_memory_verify([](void *rx, void *rw) -> bool {
-        if (++seen < 3) return ir_jit_verify_aliases(rx, rw);
+        if (++seen < 5) return ir_jit_verify_aliases(rx, rw);
         expected = rx;
         assert(!mprotect(rw, getpagesize(), PROT_NONE));
         return ir_jit_verify_aliases(rx, rw);
@@ -113,7 +128,7 @@ static void shared() {
     assert(ir_jit_memory_verify([](void *rx, void *rw) -> bool {
         ++probes;
         return ir_jit_verify_aliases(rx, rw);
-    }) && probes == 3);
+    }) && probes == 5);
     const auto *api = ir_jit_memory_api();
     auto wRX = (char *)region[1].rx + 3 * page;
     auto wRW = (char *)region[1].rw + 3 * page;
@@ -322,7 +337,7 @@ final class Memory: @unchecked Sendable {
     var capacity: Int { lastConsoleBytes == 0 ? Int.max : lastConsoleBytes ?? 0 }
     func prepared(bytes: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        precondition(attached)
+        precondition(attached != JITInstallation.usesHostJIT)
         if succeeds { pendingRepair = false }
         lastConsoleBytes = bytes
         allocations += 1; ready = succeeds; return ready
@@ -351,7 +366,10 @@ func ir_jit_verification_stage() -> UnsafePointer<CChar> {
 func ir_jit_memory_has_capacity(_ bytes: Int) -> Bool {
     !ir_jit_memory_needs_repair() && Memory.shared.isReady(bytes)
 }
-func ir_jit_memory_prepare_sized(_ callback: Int, _ bytes: Int) -> Bool { Memory.shared.prepared(bytes: bytes) }
+func ir_jit_memory_prepare_sized(_ callback: Int, _ bytes: Int) -> Bool {
+    precondition(callback == (JITInstallation.usesHostJIT ? 2 : 1))
+    return Memory.shared.prepared(bytes: bytes)
+}
 enum IridiumMadeiraRuntime {
     static func prepareJITMemory() -> Bool { Memory.shared.windows() }
     static let shared = Idle()
@@ -360,7 +378,9 @@ enum IridiumMadeiraRuntime {
     static var jitMemoryReady: Bool { Memory.shared.windowsVerified }
     static func verifyJITMemory() -> Bool { Memory.shared.verifyWindows() }
 }
-let ir_jit_prepare_region = 1
+let ir_jit_prepare_region = 1, ir_jit_prepare_host_region = 2
+enum JITInstallation { static var usesHostJIT = false }
+struct SigningStatus { static var current = SigningStatus(); var debugged = false }
 func isDebuggerAttached() -> Bool { Memory.shared.attached }
 func ir_jit_verify_console_memory() -> Bool {
     precondition(!isDebuggerAttached())
@@ -372,7 +392,7 @@ func ir_jit_verify_console_memory() -> Bool {
     return Memory.shared.isReady() && Memory.shared.consoleCheckPasses
 }
 enum IridiumConsoleSession { static let shared = Idle(); struct Idle { let isActive = false } }
-enum MadeiraBuiltInJIT { static let isAvailable = true; static let unavailableReason: String? = nil }
+enum MadeiraBuiltInJIT { static var isAvailable = true; static let unavailableReason: String? = nil }
 @MainActor enum LogStore { static let shared = Logger(); struct Logger { func log(_ text: String) {} } }
 @MainActor final class RuntimePerformanceDiagnostics {
     static let shared = RuntimePerformanceDiagnostics()
@@ -471,6 +491,30 @@ BODY
         precondition(!failedTwice && !persistent.offlineMemoryReady && persistent.enables == 2)
         let recovered = await persistent.offline()
         precondition(recovered && persistent.offlineMemoryReady && persistent.enables == 3)
+
+        Memory.shared.ready = false; Memory.shared.windowsReady = false; Memory.shared.windowsVerified = false
+        MadeiraBuiltInJIT.isAvailable = false
+        let hosted = Host()
+        let missing = await hosted.offline()
+        precondition(!missing)
+        JITInstallation.usesHostJIT = true
+        let denied = await hosted.offline()
+        precondition(!denied && hosted.error?.contains("LiveContainer") == true)
+        SigningStatus.current.debugged = true
+        Memory.shared.attached = true
+        let attached = await hosted.offline()
+        precondition(!attached)
+        Memory.shared.attached = false
+        Memory.shared.consoleFailures = 2
+        let bad = await hosted.offline()
+        precondition(!bad && !hosted.offlineMemoryReady)
+        let prepared = await hosted.offline()
+        precondition(prepared && hosted.offlineMemoryReady)
+        let allocations = Memory.shared.allocations
+        let switched = await hosted.windows()
+        let returned = await hosted.prepare()
+        precondition(switched && returned && Memory.shared.allocations == allocations)
+        precondition(hosted.enables == 0 && hosted.detaches == 0)
     }
 }
 '''.replace('BODY', body)

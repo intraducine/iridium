@@ -5,6 +5,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+void *ir_jit_prepare_host_region(void *address, size_t bytes);
 void *ir_jit_prepare_region(void *address, size_t bytes);
 typedef struct {
     void *rx, *rw;

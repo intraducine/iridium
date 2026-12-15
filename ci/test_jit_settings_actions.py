@@ -28,6 +28,8 @@ class JITSettingsActionTests(unittest.TestCase):
 import Foundation
 METHODS
 enum JITPairingFileStore { static var isImported = false }
+enum JITInstallation { static var usesHostJIT = false }
+struct SigningStatus { static var current = SigningStatus(); var debugged = false }
 enum MadeiraBuiltInJIT { static var isAvailable = true }
 final class JITCoordinator {
     static let shared = JITCoordinator()
@@ -88,6 +90,17 @@ for method in JITMethod.allCases {
             }
         }
     }
+}
+
+JITInstallation.usesHostJIT = true
+MadeiraBuiltInJIT.isAvailable = false
+JITPairingFileStore.isImported = false
+for granted in [false, true] {
+    SigningStatus.current.debugged = granted
+    let settings = SettingsFixture()
+    settings.enableJIT()
+    precondition(settings.showingJITSetup == !granted)
+    precondition(settings.coordinator.enables == (granted ? 1 : 0))
 }
 
 // Supported Pair Again must reveal the built-in panel before pairing starts;

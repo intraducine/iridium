@@ -15,8 +15,9 @@ Library and Settings navigation do not play UI sounds or activate an audio
 session. Game audio and touch haptics remain owned by their existing systems.
 
 The built-in JIT helper and source-built StikJIT framework target iOS 18.
-The older OS uses imported pairing and manual LocalDevVPN setup. The owned
-helper and executable-memory checks still gate runtime launch.
+Standalone uses its own helper. On iOS 18, LiveContainer can grant JIT at
+launch without a script. Iridium checks the host grant before allocation
+and verifies executable memory in both paths before admitting a game.
 
 The library uses lazy cover views and changes focus only at cover boundaries.
 Backdrop transitions retain an opaque outgoing image and at most two layers.
@@ -289,12 +290,13 @@ Shared allocations use the process address limits, not the older PSP helper
 protocol's 64 GiB wire limit. Legacy helper validation remains unchanged.
 Console adapters borrow read/execute and read/write views, return their leases
 only after shutdown, and keep the prepared mappings until the app exits. The
-shared coordinator uses its owned built-in helper, closes it and restores the
-network before starting a core. Foreign debugger connections are not adopted. Failed helper cleanup retains restart-required admission. Each core
-keeps its own compiler, execution probe, library and version pin.
-After detach, Iridium checks both Windows and console views. It can repair a
-failed, unused mapping once per request with the owned helper, then checks the
-result after detach. Signal-handler conflicts leave the mappings intact.
+standalone coordinator closes its own helper and restores the network before
+starting a core. A failed cleanup requires a restart. On iOS 18, LiveContainer
+can supply the grant without leaving a debugger attached. Neither path adopts
+a foreign debugger. Each core keeps its compiler, probe, library and version pin.
+Iridium prepares the final executable views and checks both through the same
+writable mapping after detach. It can repair a failed, unused mapping once
+per request. Signal-handler conflicts leave the mappings intact.
 
 Dolphin's extension interface is version 2. Its TXM allocator delegates code
 blocks to the shared service instead of retaining a private 512 MiB region.
@@ -313,8 +315,8 @@ compiled with the pinned Madeira cross compiler and audited against its source a
 engine pin. Checked creation hooks track Wine guest threads with retained Mach
 thread ports while preserving Wine's join/detach ownership. The app returns
 admission only after job completion and guest-thread drain; retained framework
-services do not block reuse. JIT setup prepares both retained Windows and reusable console arenas once;
-closing a game preserves those mappings. A checked Madeira server adaptation sends
+services do not block reuse. JIT setup prepares one shared arena at the final execution addresses.
+Closing a game preserves those mappings. A checked Madeira server adaptation sends
 SIGQUIT through the shared task only for threads in this host process. Other
 signals and debugger memory access keep their upstream behavior. Process thread
 counts and deferred TEB disposal are keyed to each pseudo-process. Cleanup waits

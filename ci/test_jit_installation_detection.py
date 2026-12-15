@@ -54,6 +54,9 @@ STATE
         }
         var combinations = 0
         for detected in [JITInstallation.standalone, .liveContainer] {
+            precondition(detected.usesHostJIT(on: 18) == (detected == .liveContainer))
+            precondition(!detected.usesHostJIT(on: 26))
+            precondition(!detected.usesHostJIT(on: 27))
             for host in ["", "standalone", "liveContainer", "invalid"] {
                 for saved in ["automatic", "standalone", "liveContainer", "", "invalid"] {
                     let accepted = host == detected.rawValue ? JITInstallation(rawValue: saved) : nil
