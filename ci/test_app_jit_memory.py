@@ -22,6 +22,7 @@ class AppJITMemoryTests(unittest.TestCase):
 #include <cassert>
 #include <atomic>
 #include <cstring>
+#include <signal.h>
 #include <initializer_list>
 #include <mach/mach.h>
 #include <sys/mman.h>
@@ -61,6 +62,53 @@ static void shared() {
     const size_t service = 16 * 1024 * 1024;
     assert(ir_jit_memory_prepare_sized(prepare, 8 * page) && preparations == 3 && lastPrepared == service);
     assert(ir_jit_memory_prepare_sized(prepare, service + 12 * page) && preparations == 4 && lastPrepared == 4 * page);
+    // An incompatible signal handler must not trigger a remap.
+    struct sigaction legacy{}, previous{};
+    legacy.sa_handler = [](int) {};
+    sigemptyset(&legacy.sa_mask);
+    assert(!sigaction(SIGILL, &legacy, &previous));
+    assert(!ir_jit_verify_console_memory() && ir_jit_verification_blocked());
+    assert(!ir_jit_memory_needs_repair());
+    assert(!sigaction(SIGILL, &previous, nullptr));
+    // Break the writable mirror, then repair it from the original Windows views.
+    assert(!ir_jit_memory_verify([](void *rx, void *rw) -> bool {
+        assert(!mprotect(rw, getpagesize(), PROT_NONE));
+        return ir_jit_verify_aliases(rx, rw);
+    }));
+    assert(!strcmp(ir_jit_verification_stage(), "read-rw"));
+    assert(ir_jit_memory_needs_repair() && !ir_jit_memory_has_capacity(8 * page));
+    assert(!ir_jit_memory_ready() && !ir_jit_memory_verified());
+    assert(!ir_jit_windows_claim(region[1].rx, page, true));
+    assert(ir_jit_memory_prepare_sized(prepare, 8 * page) && preparations == 4);
+    // A failed Windows source needs fresh preparation at its original address.
+    assert(!mprotect(region[1].rw, page, PROT_NONE));
+    assert(!ir_jit_verify_aliases(region[1].rx, region[1].rw));
+    ir_jit_memory_reject_windows_region(region[1].rx);
+    assert(!ir_jit_memory_prepare_sized([](void *, size_t) -> void * { return nullptr; }, 8 * page));
+    assert(ir_jit_memory_needs_repair() && !ir_jit_verify_console_memory());
+    static void *expected;
+    static size_t length;
+    expected = region[1].rx;
+    length = region[1].bytes;
+    auto retry = [](void *address, size_t bytes) -> void * {
+        assert(address == expected && bytes == length);
+        assert(ir_jit_memory_needs_repair() && !ir_jit_memory_verified());
+        assert(!ir_jit_memory_prepare_sized(prepare, bytes));
+        expected = nullptr;
+        return address;
+    };
+    assert(ir_jit_memory_prepare_sized(retry, 8 * page) && !expected);
+    // Reject just the extension, never rewrite the verified Windows addresses.
+    static unsigned seen;
+    assert(!ir_jit_memory_verify([](void *rx, void *rw) -> bool {
+        if (++seen < 3) return ir_jit_verify_aliases(rx, rw);
+        expected = rx;
+        assert(!mprotect(rw, getpagesize(), PROT_NONE));
+        return ir_jit_verify_aliases(rx, rw);
+    }));
+    length = service + 4 * page;
+    assert(ir_jit_memory_prepare_sized(retry, 8 * page) && !expected);
+    assert(!ir_jit_memory_needs_repair() && !ir_jit_memory_verified());
     static unsigned probes;
     assert(ir_jit_memory_verify([](void *rx, void *rw) -> bool {
         ++probes;
@@ -111,6 +159,7 @@ int main(int argc, char **) {
     assert(api->allocate(8, &rx, &rw) && api->allocate(8, &otherRX, &otherRW));
     emit(rx, rw, 42);
     assert(!ir_jit_verify_aliases(rx, otherRW)); // The original code already returns 42.
+    assert(!strcmp(ir_jit_verification_stage(), "alias-mismatch"));
     assert(*(uint64_t *)otherRW == 0 && ((unsigned (*)())rx)() == 42);
     assert(ir_jit_verify_aliases(rx, rw) && ((unsigned (*)())rx)() == 42);
     assert(api->release(rx, 8) && api->release(otherRX, 8));
@@ -213,7 +262,12 @@ class AppJITCoordinatorTests(unittest.TestCase):
             Pool.verifiedAddresses.append(address)
             return Int(bitPattern: rw) - address == 4096 && address != Pool.failedAddress
         }
+        func ir_jit_verification_blocked() -> Bool { false }
+        func ir_jit_memory_reject_windows_region(_ rx: UnsafeMutableRawPointer) {
+            Pool.rejected.append(Int(bitPattern: rx))
+        }
         enum Pool {
+            static var rejected: [Int] = []
             static var calls=0
             static var verifiedAddresses: [Int] = []
             static var failedAddress = 4224
@@ -236,6 +290,7 @@ class AppJITCoordinatorTests(unittest.TestCase):
         }
         precondition(Pool.calls==2 && !Pool.poolExecutionVerified)
         precondition(!Pool.verifyPreparedPool() && !Pool.poolExecutionVerified)
+        precondition(Pool.rejected == [4224])
         Pool.verifiedAddresses.removeAll()
         Pool.failedAddress = 0
         precondition(Pool.verifyPreparedPool() && Pool.poolExecutionVerified)
@@ -262,10 +317,13 @@ final class Memory: @unchecked Sendable {
     let lock = NSLock()
     var ready = false, windowsReady = false, windowsVerified = false, succeeds = true
     var attached = false, consoleCheckPasses = true
+    var pendingRepair = false, consoleFailures = 0, windowsFailures = 0
     var allocations = 0, windowsAllocations = 0, lastConsoleBytes: Int?
     var capacity: Int { lastConsoleBytes == 0 ? Int.max : lastConsoleBytes ?? 0 }
     func prepared(bytes: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
+        precondition(attached)
+        if succeeds { pendingRepair = false }
         lastConsoleBytes = bytes
         allocations += 1; ready = succeeds; return ready
     }
@@ -276,11 +334,23 @@ final class Memory: @unchecked Sendable {
     func isWindowsReady() -> Bool { lock.lock(); defer { lock.unlock() }; return windowsReady }
     func verifyWindows() -> Bool {
         precondition(!attached)
+        if windowsFailures > 0 {
+            windowsFailures -= 1
+            pendingRepair = true
+            return false
+        }
         windowsVerified = isWindowsReady()
         return windowsVerified
     }
 }
-func ir_jit_memory_has_capacity(_ bytes: Int) -> Bool { Memory.shared.isReady(bytes) }
+func ir_jit_memory_needs_repair() -> Bool { Memory.shared.pendingRepair }
+func ir_jit_verification_stage() -> UnsafePointer<CChar> {
+    let label: StaticString = "alias-mismatch"
+    return UnsafeRawPointer(label.utf8Start).assumingMemoryBound(to: CChar.self)
+}
+func ir_jit_memory_has_capacity(_ bytes: Int) -> Bool {
+    !ir_jit_memory_needs_repair() && Memory.shared.isReady(bytes)
+}
 func ir_jit_memory_prepare_sized(_ callback: Int, _ bytes: Int) -> Bool { Memory.shared.prepared(bytes: bytes) }
 enum IridiumMadeiraRuntime {
     static func prepareJITMemory() -> Bool { Memory.shared.windows() }
@@ -294,6 +364,11 @@ let ir_jit_prepare_region = 1
 func isDebuggerAttached() -> Bool { Memory.shared.attached }
 func ir_jit_verify_console_memory() -> Bool {
     precondition(!isDebuggerAttached())
+    if Memory.shared.consoleFailures > 0 {
+        Memory.shared.consoleFailures -= 1
+        Memory.shared.pendingRepair = true
+        return false
+    }
     return Memory.shared.isReady() && Memory.shared.consoleCheckPasses
 }
 enum IridiumConsoleSession { static let shared = Idle(); struct Idle { let isActive = false } }
@@ -375,6 +450,27 @@ BODY
         let windowsAfterConsole = await offline.windows()
         let consoleAfterWindows = await offline.prepare()
         precondition(windowsAfterConsole && consoleAfterWindows && offline.enables == 1 && offline.detaches == 1)
+        for windowsFailure in [false, true] {
+            Memory.shared.ready = false
+            Memory.shared.windowsReady = false
+            Memory.shared.windowsVerified = false
+            if windowsFailure { Memory.shared.windowsFailures = 1 }
+            else { Memory.shared.consoleFailures = 1 }
+            let recovering = Host()
+            let recovered = await recovering.offline()
+            precondition(recovered && recovering.offlineMemoryReady)
+            precondition(recovering.enables == 2 && recovering.detaches == 2)
+            let switched = await recovering.windows()
+            let returned = await recovering.prepare()
+            precondition(switched && returned && recovering.enables == 2)
+        }
+        Memory.shared.ready = false
+        Memory.shared.consoleFailures = 2
+        let persistent = Host()
+        let failedTwice = await persistent.offline()
+        precondition(!failedTwice && !persistent.offlineMemoryReady && persistent.enables == 2)
+        let recovered = await persistent.offline()
+        precondition(recovered && persistent.offlineMemoryReady && persistent.enables == 3)
     }
 }
 '''.replace('BODY', body)

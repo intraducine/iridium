@@ -17,6 +17,8 @@ void ir_jit_windows_release_code(void *rx, size_t bytes);
 void ir_jit_memory_set_windows_reclaimer(void (*reclaim)(void));
 bool ir_jit_memory_intersects(const void *address, size_t bytes);
 bool ir_jit_memory_verified(void);
+void ir_jit_memory_reject_windows_region(void *rx);
+bool ir_jit_memory_needs_repair(void);
 bool ir_jit_memory_verify(bool (*probe)(void *, void *));
 // Zero requests the full shared capacity.
 bool ir_jit_memory_has_capacity(size_t bytes);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "IRJITMemory.h"
 #include "IRJITPrepare.h"
+#include "IRJITReadiness.h"
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -27,6 +28,9 @@ static uint8_t windows_pages[PAGE_COUNT];
 static uint32_t leases[PAGE_COUNT];
 static bool reused[PAGE_COUNT];
 static bool preparing;
+// Only a failed, unused span can be repaired. Keep both views at stable addresses.
+static size_t repair_start, repair_end;
+static bool repair_windows_source;
 static _Atomic(void (*)(void)) windows_reclaimer;
 
 void ir_jit_memory_set_windows_reclaimer(void (*reclaim)(void)) {
@@ -66,13 +70,36 @@ void *ir_jit_prepare_region(void *address, size_t bytes) {
 
 bool ir_jit_memory_ready(void) {
     pthread_mutex_lock(&mutex);
-    bool ready = read_view && write_view;
+    bool ready = read_view && write_view && !preparing && !repair_end;
     pthread_mutex_unlock(&mutex);
     return ready;
 }
+bool ir_jit_memory_needs_repair(void) {
+    pthread_mutex_lock(&mutex);
+    bool pending = repair_end != 0;
+    pthread_mutex_unlock(&mutex);
+    return pending;
+}
+
+void ir_jit_memory_reject_windows_region(void *rx) {
+    pthread_mutex_lock(&mutex);
+    size_t start = 0;
+    for (size_t i = 0; !preparing && i < windows_count; ++i) {
+        if (windows_regions[i].rx == rx) {
+            repair_start = start;
+            repair_end = start + windows_regions[i].bytes;
+            repair_windows_source = true;
+            verified_bytes = 0;
+            break;
+        }
+        start += windows_regions[i].bytes;
+    }
+    pthread_mutex_unlock(&mutex);
+}
+
 bool ir_jit_memory_has_capacity(size_t bytes) {
     pthread_mutex_lock(&mutex);
-    bool ready = prepared_bytes >= (bytes ? bytes : POOL_BYTES);
+    bool ready = !preparing && !repair_end && prepared_bytes >= (bytes ? bytes : POOL_BYTES);
     pthread_mutex_unlock(&mutex);
     return ready;
 }
@@ -145,7 +172,7 @@ static size_t windows_page_index(void *rx, size_t bytes) {
 bool ir_jit_windows_claim(void *rx, size_t bytes, bool code) {
     pthread_mutex_lock(&mutex);
     size_t first = windows_page_index(rx, bytes);
-    bool available = first < PAGE_COUNT && verified_bytes >= windows_bytes;
+    bool available = !preparing && !repair_end && first < PAGE_COUNT && verified_bytes >= windows_bytes;
     size_t end = first + (available ? bytes / PAGE_BYTES : 0);
     for (size_t j = first; available && j < end; ++j) available = !leases[j];
     if (available) {
@@ -183,6 +210,34 @@ bool ir_jit_memory_intersects(const void *address, size_t bytes) {
     return overlaps;
 }
 
+// Called only while preparing, with the allocator lock released. Never move a
+// Windows region or overwrite a page that has been handed to a runtime.
+static bool repair_region(void *(*prepare)(void *, size_t)) {
+    size_t length = repair_end - repair_start;
+    vm_address_t rx = (vm_address_t)read_view + repair_start;
+    vm_address_t rw = (vm_address_t)write_view + repair_start;
+    if (repair_start >= windows_bytes) {
+        // Prepare the final executable view directly on retry. Derive its
+        // writable view from that same mapping before the helper detaches.
+        return prepare((void *)rx, length) == (void *)rx &&
+               alias((void *)rx, rw, length, VM_PROT_READ | VM_PROT_WRITE);
+    }
+    size_t offset = 0;
+    for (size_t i = 0; i < windows_count; ++i) {
+        const IRJITWindowsRegion *r = &windows_regions[i];
+        if (offset == repair_start && r->bytes == length) {
+            if (repair_windows_source &&
+                (prepare(r->rx, length) != r->rx ||
+                 !alias(r->rx, (vm_address_t)r->rw, length, VM_PROT_READ | VM_PROT_WRITE))) return false;
+            if (!prepared_bytes) return true;
+            return alias(r->rx, rx, length, VM_PROT_READ | VM_PROT_EXECUTE) &&
+                   alias(r->rw, rw, length, VM_PROT_READ | VM_PROT_WRITE);
+        }
+        offset += r->bytes;
+    }
+    return false;
+}
+
 bool ir_jit_memory_prepare_sized(void *(*prepare)(void *, size_t), size_t bytes) {
     if (!bytes) bytes = POOL_BYTES;
     if (bytes > ARENA_BYTES || bytes % PAGE_BYTES) return false;
@@ -191,15 +246,29 @@ bool ir_jit_memory_prepare_sized(void *(*prepare)(void *, size_t), size_t bytes)
     // span for those allocations even if the Windows layout uses the full budget.
     size_t minimum = windows_bytes ? windows_bytes + CONSOLE_SERVICE_BYTES : 0;
     if (bytes < minimum) bytes = minimum;
-    if (prepared_bytes >= bytes) { pthread_mutex_unlock(&mutex); return true; }
+    if (!preparing && !repair_end && prepared_bytes >= bytes) { pthread_mutex_unlock(&mutex); return true; }
     if (!prepare || preparing || getpagesize() != PAGE_BYTES) { pthread_mutex_unlock(&mutex); return false; }
     for (size_t i = 0; i < prepared_bytes / PAGE_BYTES; ++i) {
         if (leases[i]) { pthread_mutex_unlock(&mutex); return false; }
     }
-    preparing = true;
+    if (repair_end) {
+        for (size_t i = repair_start / PAGE_BYTES; i < repair_end / PAGE_BYTES; ++i) {
+            if (reused[i]) { pthread_mutex_unlock(&mutex); return false; }
+        }
+        preparing = true;
+        pthread_mutex_unlock(&mutex);
+        bool repaired = repair_region(prepare);
+        pthread_mutex_lock(&mutex);
+        preparing = false;
+        if (!repaired) { pthread_mutex_unlock(&mutex); return false; }
+        repair_start = repair_end = 0;
+        repair_windows_source = false;
+        if (prepared_bytes >= bytes) { pthread_mutex_unlock(&mutex); return true; }
+    }
     size_t existing = prepared_bytes;
     size_t arena_bytes = minimum > POOL_BYTES ? minimum : POOL_BYTES;
-    if (bytes > arena_bytes) { preparing = false; pthread_mutex_unlock(&mutex); return false; }
+    if (bytes > arena_bytes) { pthread_mutex_unlock(&mutex); return false; }
+    preparing = true;
     vm_address_t rx = (vm_address_t)read_view, rw = (vm_address_t)write_view;
     pthread_mutex_unlock(&mutex);
 
@@ -229,7 +298,7 @@ bool ir_jit_memory_prepare_sized(void *(*prepare)(void *, size_t), size_t bytes)
             (uintptr_t)backing >= map.min_address && (uintptr_t)backing < map.max_address &&
             added <= map.max_address - (uintptr_t)backing;
         ready = valid && alias(backing, rx + cursor, added, VM_PROT_READ | VM_PROT_EXECUTE) &&
-                         alias(backing, rw + cursor, added, VM_PROT_READ | VM_PROT_WRITE);
+                         alias((void *)(rx + cursor), rw + cursor, added, VM_PROT_READ | VM_PROT_WRITE);
         if (valid) vm_deallocate(mach_task_self(), (vm_address_t)backing, added);
     }
 
@@ -255,14 +324,18 @@ static bool verify_region(size_t start, size_t end, bool (*probe)(void *, void *
     for (size_t i = start / PAGE_BYTES; i < end / PAGE_BYTES; ++i) {
         if (leases[i] || windows_pages[i]) continue;
         size_t offset = i * PAGE_BYTES;
-        return probe((char *)read_view + offset, (char *)write_view + offset);
+        if (probe((char *)read_view + offset, (char *)write_view + offset)) return true;
+        if (probe == ir_jit_verify_aliases && ir_jit_verification_blocked()) return false;
+        repair_start = start;
+        repair_end = end;
+        return false;
     }
     return false;
 }
 
 bool ir_jit_memory_verified(void) {
     pthread_mutex_lock(&mutex);
-    bool ready = prepared_bytes && verified_bytes == prepared_bytes && !preparing;
+    bool ready = prepared_bytes && verified_bytes == prepared_bytes && !preparing && !repair_end;
     pthread_mutex_unlock(&mutex);
     return ready;
 }
@@ -270,7 +343,7 @@ bool ir_jit_memory_verified(void) {
 bool ir_jit_memory_verify(bool (*probe)(void *, void *)) {
     if (!probe) return false;
     pthread_mutex_lock(&mutex);
-    bool ready = prepared_bytes && !preparing;
+    bool ready = prepared_bytes && !preparing && !repair_end;
     if (ready && verified_bytes < prepared_bytes) {
         size_t offset = 0;
         for (size_t i = 0; ready && i < windows_count; ++i) {
@@ -292,7 +365,7 @@ static bool allocate_from_arena(size_t bytes, void **rx, void **rw) {
     if (!rx || !rw || !bytes || bytes > POOL_BYTES) return false;
     size_t pages = (bytes + PAGE_BYTES - 1) / PAGE_BYTES;
     pthread_mutex_lock(&mutex);
-    if (!prepared_bytes || preparing) { pthread_mutex_unlock(&mutex); return false; }
+    if (!prepared_bytes || preparing || repair_end) { pthread_mutex_unlock(&mutex); return false; }
     size_t run = 0, available = 0, largest = 0;
     // Prefer high addresses so small persistent console allocations land past
     // the Windows span. Big caches can extend down into unclaimed Windows pages.

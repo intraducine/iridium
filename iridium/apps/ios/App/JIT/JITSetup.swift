@@ -294,7 +294,7 @@ final class JITCoordinator: ObservableObject {
         prepareMemory(for: .windows, completion: completion)
     }
 
-    private func prepareMemory(for target: MemoryTarget, completion: @escaping (Result<Void, Error>) -> Void) {
+    private func prepareMemory(for target: MemoryTarget, allowRepair: Bool = true, completion: @escaping (Result<Void, Error>) -> Void) {
         let fail: (String) -> Void = { message in
             self.status = nil; self.error = message
             completion(.failure(CoordinatorError.setupRequired(message)))
@@ -307,6 +307,11 @@ final class JITCoordinator: ObservableObject {
             completion(.failure(CoordinatorError.setupRequired("Wait for the current JIT request to finish."))); return
         }
 
+        let repairing = ir_jit_memory_needs_repair()
+        if repairing && (IridiumConsoleSession.shared.isActive || IridiumMadeiraRuntime.shared.isBusy) {
+            fail("Close the current game before repairing JIT.")
+            return
+        }
         let needWindows = !IridiumMadeiraRuntime.jitMemoryReady
         let consoleBytes = target.minimumBytes
         let consolePrepared = ir_jit_memory_has_capacity(consoleBytes)
@@ -332,20 +337,41 @@ final class JITCoordinator: ObservableObject {
             self.busy = true
             self.status = "Verifying JIT with the helper disconnected…"
             DispatchQueue.global(qos: .userInitiated).async {
-                let windowsVerified = !needWindows || (windowsAllocated && IridiumMadeiraRuntime.verifyJITMemory())
-                let consoleVerified = !needConsole || (consoleAllocated && ir_jit_verify_console_memory())
+                let canVerify = windowsAllocated && consoleAllocated
+                let windowsVerified = canVerify && (!needWindows || IridiumMadeiraRuntime.verifyJITMemory())
+                let windowsStage = windowsVerified ? "ok" : String(cString: ir_jit_verification_stage())
+                let consoleVerified = windowsVerified && (!needConsole || ir_jit_verify_console_memory())
+                let consoleStage = consoleVerified ? "ok" : String(cString: ir_jit_verification_stage())
+                let repairNeeded = ir_jit_memory_needs_repair()
                 DispatchQueue.main.async {
                     if needConsole { self.consoleMemoryVerified = consoleVerified }
                     self.memoryPreparationInProgress = false; self.busy = false
                     let passed = windowsVerified && consoleVerified
-                    RuntimePerformanceDiagnostics.shared.record("jit-\(target.name)-\(passed ? "ready" : "failed")")
+                    let canRetry = allowRepair && !repairing && repairNeeded && canVerify &&
+                        !IridiumConsoleSession.shared.isActive && !IridiumMadeiraRuntime.shared.isBusy
+                    let phase = passed ? "ready" : (canRetry ? "repair" : "failed")
+                    RuntimePerformanceDiagnostics.shared.record("jit-\(target.name)-\(phase)")
+                    let windowsResult = canVerify ? windowsStage : "skipped"
+                    let consoleResult = windowsVerified ? consoleStage : "skipped"
+                    LogStore.shared.log("[jit-verify] target=\(target.name) windows=\(windowsResult) console=\(consoleResult) repair=\(repairNeeded)")
                     guard passed else {
-                        let failed = [windowsVerified ? nil : "Windows", consoleVerified ? nil : "console"].compactMap { $0 }
-                        let names = failed.joined(separator: " and ")
-                        if !windowsAllocated || !consoleAllocated {
-                            fail("Could not prepare \(names) JIT memory. Close other games and try Enable JIT again while connected. If memory is still unavailable, reopen Iridium and enable JIT before playing.")
+                        if windowsResult == "restore-handlers" || consoleResult == "restore-handlers" {
+                            self.memoryCleanupFailed = true
+                            fail("JIT cleanup failed. Reopen Iridium before starting a game.")
+                            return
+                        }
+                        if canRetry {
+                            self.prepareMemory(for: target, allowRepair: false, completion: completion)
+                            return
+                        }
+                        if !canVerify {
+                            let region = windowsAllocated ? "shared" : "Windows"
+                            fail("Could not prepare \(region) JIT memory. Close other games and try Enable JIT again while connected.")
+                        } else if windowsResult == "signal-handler" || consoleResult == "signal-handler" {
+                            fail("Another runtime blocked the JIT check. Reopen Iridium and enable JIT before starting a game.")
                         } else {
-                            fail("Could not verify \(names) JIT after disconnecting the helper. Try Enable JIT again. If it still fails, reopen Iridium while connected.")
+                            let region = windowsVerified ? "console" : "Windows"
+                            fail("Could not verify \(region) JIT. Try Enable JIT again while connected.")
                         }
                         return
                     }
@@ -355,7 +381,7 @@ final class JITCoordinator: ObservableObject {
             }
         }
 
-        // A failed check can be retried using the existing mappings without a helper.
+        // A transient failure can reuse intact views. Rejected regions need the owned helper.
         if !prepareWindows && !prepareConsole {
             guard !isDebuggerAttached() else {
                 fail("Disconnect the debugger, then try Enable JIT again."); return
@@ -380,7 +406,7 @@ final class JITCoordinator: ObservableObject {
             }
             self.memoryPreparationInProgress = true; self.busy = true
             if prepareConsole { self.consoleMemoryVerified = false }
-            self.status = "Preparing shared JIT memory…"
+            self.status = repairing ? "Repairing shared JIT memory…" : "Preparing shared JIT memory…"
             RuntimePerformanceDiagnostics.shared.record("jit-\(target.name)-prepare")
             let started = ProcessInfo.processInfo.systemUptime
             DispatchQueue.global(qos: .userInitiated).async {
@@ -782,7 +808,7 @@ final class JITCoordinator: ObservableObject {
                     completion(false); return
                 }
                 self.enableRequest = nil; self.busy = false
-                RuntimeDiagnosticLogFiles.writeConsoleLine("[JIT] Owned helper closed; shared service is available.")
+                RuntimeDiagnosticLogFiles.writeConsoleLine("[JIT] Owned helper closed.")
                 completion(true)
             }
         }

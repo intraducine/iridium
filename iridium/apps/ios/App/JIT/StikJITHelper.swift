@@ -301,7 +301,12 @@ enum StikJITHelper {
         guard let cachedPool else { return false }
         if poolVerified { return true }
         poolVerified = cachedPool.executableOffsets.allSatisfy {
-            ir_jit_verify_aliases(cachedPool.rx + $0, cachedPool.rw + $0)
+            let rx = cachedPool.rx + $0
+            guard ir_jit_verify_aliases(rx, cachedPool.rw + $0) else {
+                if !ir_jit_verification_blocked() { ir_jit_memory_reject_windows_region(rx) }
+                return false
+            }
+            return true
         }
         return poolVerified
     }

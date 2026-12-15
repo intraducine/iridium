@@ -292,6 +292,9 @@ only after shutdown, and keep the prepared mappings until the app exits. The
 shared coordinator uses its owned built-in helper, closes it and restores the
 network before starting a core. Foreign debugger connections are not adopted. Failed helper cleanup retains restart-required admission. Each core
 keeps its own compiler, execution probe, library and version pin.
+After detach, Iridium checks both Windows and console views. It can repair a
+failed, unused mapping once per request with the owned helper, then checks the
+result after detach. Signal-handler conflicts leave the mappings intact.
 
 Dolphin's extension interface is version 2. Its TXM allocator delegates code
 blocks to the shared service instead of retaining a private 512 MiB region.

@@ -42,12 +42,14 @@ struct LibraryTitleText: View {
     }
 }
 
-/// Whether JIT is available (the debugger is attached), checked every 2 s like
-/// LibraryStatus. Shared by the title's bolt and the Enable JIT buttons, which
-/// are disabled once it is.
+/// An owned pool must pass both checks. External JIT can start without a pool.
 final class LibraryJITState: ObservableObject {
     static let shared = LibraryJITState()
-    @Published private(set) var enabled = ir_jit_memory_ready() || StikJITHelper.ready
+    private static var available: Bool {
+        if StikJITHelper.poolReady { return IridiumMadeiraRuntime.jitMemoryReady }
+        return StikJITHelper.ready
+    }
+    @Published private(set) var enabled = LibraryJITState.available
     private var timer: Timer?
     private init() {
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
@@ -55,7 +57,7 @@ final class LibraryJITState: ObservableObject {
         self.timer = timer
     }
     func refresh() {
-        let now = ir_jit_memory_ready() || StikJITHelper.ready
+        let now = Self.available
         guard now != enabled else { return }
         withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .default) { enabled = now }
     }
