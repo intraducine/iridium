@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "madeiraRevision": "5fda6a0e9543e5de1df010aff35748ab913fd0d9",
+  "madeiraRevision": "9a05b631580f709cce57e03f6bfd3e784e5a1f9d",
   "api": {
     "functions": {
       "jit_region_create": "JITRegion *(size_t)",
@@ -489,6 +489,10 @@
         ],
         [
           "reports",
+          "unsigned int"
+        ],
+        [
+          "reader",
           "unsigned int"
         ]
       ]

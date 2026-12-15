@@ -34,16 +34,16 @@ NATIVE_INPUTS = MEDIA_INPUTS + (
     'iridium/apps/ios/project.yml', 'iridium/apps/ios/madeira.yml', '.gitmodules')
 
 COMPONENT_INPUTS = {
-    'madeira-native': ('vendor/Madeira', 'ci/madeira-frontend.py', 'ci/madeira_managed_patches.py', 'ci/madeira_components.py', 'ci/runtime-inputs.json',
+    'madeira-native': ('vendor/Madeira', 'ci/madeira-frontend.py', 'ci/madeira_archive.py', 'ci/madeira_managed_patches.py', 'ci/madeira_components.py', 'ci/runtime-inputs.json',
                        'ci/local_build_tools.py', 'ci/fetch-runtime-inputs.py', 'ci/madeira_audio_volume.py',
                        'ci/madeira_threads.py', 'iridium/apps/ios/RuntimeBridge/IRWindowsThreads.c',
                        'iridium/apps/ios/RuntimeBridge/IRWindowsThreads.h',
                        'iridium/apps/ios/RuntimeBridge/IRWindowsMetal.h', 'iridium/apps/ios/RuntimeBridge/IRWindowsJITPool.h', 'iridium/apps/ios/RuntimeBridge/IRWindowsMetalEvents.h',
                        'iridium/apps/ios/RuntimeBridge/IRAudioVolume.c',
                        'iridium/apps/ios/RuntimeBridge/IRAudioVolume.h'),
-    'madeira-windows': ('vendor/Madeira', 'ci/madeira-frontend.py', 'ci/madeira_managed_patches.py', 'ci/madeira_components.py', 'ci/runtime-inputs.json',
+    'madeira-windows': ('vendor/Madeira', 'ci/madeira-frontend.py', 'ci/madeira_archive.py', 'ci/madeira_managed_patches.py', 'ci/madeira_components.py', 'ci/runtime-inputs.json',
                         'ci/local_build_tools.py', 'ci/fetch-runtime-inputs.py',
-                        'ci/build-madeira-windows.py', 'ci/free-build-space.py'),
+                        'ci/madeira_windows_recipes.py', 'ci/build-madeira-windows.py', 'ci/free-build-space.py'),
     # App UI, docs, and tools are not inputs to the native compiler recipes.
     # Track Madeira's compiler trees rather than its entire repository.
     # Both XcodeGen specs configure the later app build, not these libraries.
@@ -97,6 +97,13 @@ MADEIRA_COMPILER_SPLIT = (
     '100644 blob a5d03b979a2e439fcfc6e0df4c1688f50bb7b476	ci/madeira-frontend.py',
     '100644 blob 53536965c2c3e87e6ba05df5fe549964b2eb0814	ci/madeira-frontend.py',
 )
+
+# Only this reviewed split can use native receipts from the mixed recipe.
+# A later edit to either shared compiler file follows exact-input comparison.
+MADEIRA_NATIVE_RECIPE_SPLIT = {
+    'ci/madeira-frontend.py': ('d2036ac2a025e2959a77c8a9408a748b7ce56d7e', '6127046170c90414810b52b4674be85eaf0f910a'),
+    'ci/madeira_components.py': ('c715fc1370dcc9f15281f0bdb72b319f8e5d75fd', '73f7df6861076d2ec9c8522bffd676cec16d18a2'),
+}
 
 SPEC = importlib.util.spec_from_file_location('linux_reuse', ROOT / 'ci/verify-linux-reuse.py')
 linux = importlib.util.module_from_spec(SPEC)
@@ -221,6 +228,11 @@ def compatible(root, revision, stage):
                 and (old, current) == MADEIRA_COMPILER_SPLIT):
             continue
         if old != current:
+            if stage == 'madeira-native' and path in MADEIRA_NATIVE_RECIPE_SPLIT and all(
+                    git(root, 'ls-tree', ref, '--', name) == f'100644 blob {blob}\t{name}'
+                    for name, blobs in MADEIRA_NATIVE_RECIPE_SPLIT.items()
+                    for ref, blob in zip((revision, 'HEAD'), blobs)):
+                continue
             raise ValueError('Changed producer input: ' + path)
     if producer_job(git(root, 'show', revision + ':' + WORKFLOW), stage) != producer_job(git(root, 'show', 'HEAD:' + WORKFLOW), stage):
         raise ValueError('Changed producer workflow: ' + stage)

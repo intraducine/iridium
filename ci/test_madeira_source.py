@@ -7,6 +7,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 from test_manual_build import load
 
 source = load('madeira_source_tests', 'collect-madeira-source.py')
@@ -181,6 +182,42 @@ class MadeiraSourceTests(unittest.TestCase):
                     self.assertEqual(revisions, {})
                     self.assertEqual(sentinel.read_bytes(), b'preserve outside source\n')
 
+    def test_source_package_includes_only_audited_zip_dependency_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            upstream = root / 'vendor/Madeira'
+            wine = upstream / 'wine'
+            wine.mkdir(parents=True)
+            original = wine / 'configure'
+            original.write_bytes(b'configure source')
+            original.chmod(0o755)
+            (wine / 'build.out').write_bytes(b'local build output')
+            revision, wine_revision = 'a' * 40, 'b' * 40
+            pins = {'revision': revision, 'dependencies': {'wine': wine_revision}}
+            zip_path = root / 'upstream.zip'
+            with ZipFile(zip_path, 'w') as archive:
+                archive.writestr('SOURCE-INFO.txt', f'commit {revision}\n   {wine_revision} wine (fixture)\n')
+                archive.write(original, 'Madeira/wine/configure')
+            stage = root / 'stage'
+            revisions = {'vendor/Madeira': revision}
+            with patch.object(source, 'ROOT', root), patch.object(source.build, 'UPSTREAM', upstream), \
+                 patch.object(source.madeira_archive, 'SOURCE', pins), \
+                 patch.object(source.madeira_archive, 'required', return_value=True), \
+                 patch.object(source.madeira_archive, 'verified_path', return_value=zip_path):
+                source.madeira_archive.verify_sources(upstream)
+                source.snapshot_madeira_zip_sources(stage, revisions)
+                self.assertEqual(revisions['vendor/Madeira/wine'], wine_revision)
+                exported = stage / 'vendor/Madeira/wine/configure'
+                self.assertEqual(exported.read_bytes(), original.read_bytes())
+                self.assertEqual(exported.stat().st_mode & 0o777, 0o755)
+                self.assertFalse(exported.with_name('build.out').exists())
+
+                elsewhere = root / 'linked-stage'
+                (elsewhere / 'vendor').mkdir(parents=True)
+                (elsewhere / 'vendor/Madeira').symlink_to(upstream, target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, 'escapes staging'):
+                    source.snapshot_madeira_zip_sources(elsewhere, revisions)
+
     def test_supplemental_freetype_uses_supplied_source_root(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -218,6 +255,20 @@ class MadeiraSourceTests(unittest.TestCase):
             self.assertEqual(revisions, {})
             self.assertFalse(destination.exists())
 
+    def test_native_build_prepares_and_validates_madeira_freetype_pin(self):
+        with tempfile.TemporaryDirectory() as folder:
+            upstream = Path(folder) / 'vendor/Madeira'
+            repo = upstream / 'research/freetype'
+            with patch.object(source.build, 'UPSTREAM', upstream), \
+                 patch.object(source.build.subprocess, 'run') as clone, \
+                 patch.object(source.build.subprocess, 'check_output', return_value='0' * 40):
+                clone.side_effect = lambda *args, **kwargs: (repo / '.git').mkdir(parents=True)
+                with self.assertRaisesRegex(ValueError, 'Unexpected FreeType revision'):
+                    source.build.prepare_freetype()
+                clone.assert_called_once_with(
+                    ['git', 'clone', '--depth', '1', '--branch', 'VER-2-15-0',
+                     'https://github.com/freetype/freetype.git', str(repo)], check=True)
+
     def test_cached_native_build_fetches_missing_source_and_preserves_audit_checks(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -239,7 +290,7 @@ class MadeiraSourceTests(unittest.TestCase):
             run = subprocess.run
             def clone(command, **kwargs):
                 if command[:2] != ['git', 'clone']: return run(command, **kwargs)
-                self.assertEqual(command, ['git', 'clone', '--depth', '1', '--branch', 'VER-2-13-3',
+                self.assertEqual(command, ['git', 'clone', '--depth', '1', '--branch', 'VER-2-15-0',
                     'https://github.com/freetype/freetype.git', str(freetype)])
                 return run(['git', 'clone', '--quiet', '--no-hardlinks', str(producer), str(freetype)], **kwargs)
             with patch.object(source, 'ROOT', root), patch.object(source.build, 'UPSTREAM', upstream), \

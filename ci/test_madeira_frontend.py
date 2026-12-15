@@ -566,14 +566,20 @@ class FrontendImportTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('swiftc'), 'Swift compiler is required')
     def test_updated_library_preserves_per_game_storage_and_reset(self):
-        folder = BUILD.UPSTREAM / 'app/Madeira'
+        folder = ROOT / 'ci/fixtures/madeira-build43/app/Madeira'
         if not (folder / 'Library.swift').is_file(): self.skipTest('Pinned Madeira source required')
         original = (folder / 'Library.swift').read_text()
         rendered = BUILD.overlay('Library.swift', original)
-        for start, end in [('    private func reloadBCD()', '    /// Apply Shared Setup:'),
-                           ('struct BCDGameValues {', '/// Game details')]:
-            self.assertEqual(madeira_presentation.between(original, start, end),
-                             madeira_presentation.between(rendered, start, end))
+        # These Swift blocks come from Madeira 0.2.0 at 5fda6a0e, pinned
+        # independently of the native engine. Check them without importing its UI.
+        for start, end, expected in [
+            ('    private func reloadBCD()', '    /// Apply Shared Setup:',
+             'c80e51f93bd23539150ed29445643eeaf9dd4b3f65412155fbf974741b75d6b4'),
+            ('struct BCDGameValues {', '/// Game details',
+             '22e5bc962c1f4534f5b2240133d4d369e04277a12d9a8fbd22f6dc1e09a51798'),
+        ]:
+            block = madeira_presentation.between(rendered, start, end)
+            self.assertEqual(hashlib.sha256(block.encode()).hexdigest(), expected)
         form = madeira_presentation.between(rendered, 'struct LibraryDetail: View {', 'struct BCDGameValues {')
         self.assertEqual(form.count('Button(recommended == nil ? "Clear Game Configuration" : "Restore Game Configuration"'), 1)
         self.assertIn('GameRecommendations.question(recommended', form)

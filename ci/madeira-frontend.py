@@ -18,13 +18,15 @@ import madeira_audio_volume
 import madeira_threads
 import madeira_managed_patches
 import madeira_components
+import madeira_archive
 
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = ROOT / 'vendor/Madeira'
 RUNTIME_BRIDGE = ROOT / 'iridium/apps/ios/RuntimeBridge'
 OUTPUT = ROOT / '.build/madeira-frontend'
 REVISION = engine_pins.get('madeira')['revision']
-FREETYPE_REVISION = engine_pins.get('madeira')['buildDependencies']['freetype']['revision']
+FREETYPE_PIN = engine_pins.get('madeira')['buildDependencies']['freetype']
+FREETYPE_REVISION = FREETYPE_PIN['revision']
 CRYPTO_LIBRARIES = ('gnutls', 'hogweed', 'nettle', 'gmp')
 def verify_pin():
     if not (ROOT / '.git').exists():
@@ -39,6 +41,8 @@ def verify_pin():
     actual = subprocess.check_output(['git', '-C', str(UPSTREAM), 'rev-parse', 'HEAD'], text=True).strip()
     if actual != REVISION:
         raise ValueError(f'Expected Madeira {REVISION}; found {actual}. Review the overlay before updating.')
+    if madeira_archive.required(UPSTREAM):
+        madeira_archive.verify_sources(UPSTREAM)
     repos = [UPSTREAM]
     for line in subprocess.check_output(['git', '-C', str(UPSTREAM), 'submodule', 'status', '--recursive'], text=True).splitlines():
         if line.startswith('-'): continue  # Large test-only submodules stay uninitialized.
@@ -113,6 +117,8 @@ def compiler_identity():
 
 def windows():
     """Build the untracked i386 farm using Madeira's original recipe."""
+    from madeira_windows_recipes import trim_windows_symbols, windows_symbol_recipe
+
     verify_pin()
     madeira_components.build(UPSTREAM, compiler_identity())
     recipe = UPSTREAM / 'build/wine-i386/build.sh'
@@ -120,7 +126,7 @@ def windows():
     key = hashlib.sha256(REVISION.encode() + inspect.getsource(windows).encode()
                          + inspect.getsource(run_checked_recipe).encode() + recipe.read_bytes()
                          + compiler_identity().encode()
-                         + madeira_components.windows_symbol_recipe()
+                         + windows_symbol_recipe()
                          + subprocess.check_output([str(UPSTREAM / 'toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/i686-w64-mingw32-clang'), '--version'])).hexdigest()
     def digest(path):
         with path.open('rb') as stream: return hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -140,7 +146,7 @@ def windows():
     outputs = sorted(path for path in (UPSTREAM / 'app/Madeira/i386-windows').glob('*')
                      if path.is_file() and not path.name.startswith('.'))
     if not outputs: raise ValueError('Madeira built no i386 runtime files')
-    madeira_components.trim_windows_symbols(UPSTREAM, outputs)
+    trim_windows_symbols(UPSTREAM, outputs)
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.write_text(json.dumps(dict(key=key, completed=time.time(),
                                     outputs={str(path.relative_to(UPSTREAM)): digest(path) for path in outputs}), indent=2) + '\n')
@@ -163,7 +169,7 @@ def prepare_freetype():
     """Prepare the pinned source before fingerprinting or restoring native outputs."""
     source = UPSTREAM / 'research/freetype'
     if not source.exists():
-        subprocess.run(['git', 'clone', '--depth', '1', '--branch', 'VER-2-13-3',
+        subprocess.run(['git', 'clone', '--depth', '1', '--branch', FREETYPE_PIN['tag'],
                         'https://github.com/freetype/freetype.git', str(source)], check=True)
     if (source / '.git').exists():
         revision = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
@@ -178,6 +184,23 @@ def stage_crypto_libraries():
         raise ValueError('The rebuilt crypto libraries are missing or empty')
     for path in archives: shutil.copy2(path, UPSTREAM / 'app/Madeira' / path.name)
     return archives
+
+
+def stage_gnutls_symbol_generator(generated):
+    # The original generator writes onto a tracked source file. Keep the
+    # generated table under the build directory and compile that copy.
+    folder = UPSTREAM / 'build/crypto-unix'
+    script = (folder / 'gen_gnutls_symtab.sh').read_text()
+    replacements = {
+        'BUILD_DIR="$(cd "$(dirname "$0")" && pwd)"': 'BUILD_DIR=' + shlex.quote(str(folder)),
+        'OUT="$BUILD_DIR/gnutls_symtab_ios.c"': 'OUT=' + shlex.quote(str(generated)),
+    }
+    for old, new in replacements.items():
+        if script.count(old) != 1: raise ValueError('Madeira GnuTLS symbol generator changed: ' + old)
+        script = script.replace(old, new)
+    recipe = generated.with_name('gen_gnutls_symtab.sh')
+    recipe.write_text(script)
+    return recipe
 
 
 def run_checked_recipe(name, env=None):
@@ -223,6 +246,25 @@ def run_checked_recipe(name, env=None):
         generated.write_text(madeira_threads.apply_virtual((UPSTREAM / 'build/ntdll-unix/virtual_ios.c').read_text(), RUNTIME_BRIDGE / 'IRWindowsJITPool.h'))
         patches.append(('compile_one "$BUILD_DIR/virtual_ios.c" "virtual"',
                         'compile_one ' + shlex.quote(str(generated)) + ' "virtual" -I"$BUILD_DIR"'))
+        if madeira_archive.required(UPSTREAM):
+            symbols = OUTPUT / 'embedding/gnutls_symtab_ios.c'
+            generator = stage_gnutls_symbol_generator(symbols)
+            patches.extend([
+                ('"$CRYPTO_DIR/gen_gnutls_symtab.sh" > /dev/null',
+                 'bash ' + shlex.quote(str(generator)) + ' > /dev/null'),
+                ('compile_one "$CRYPTO_DIR/gnutls_symtab_ios.c" "gnutls_symtab_ios"',
+                 'compile_one ' + shlex.quote(str(symbols)) + ' "gnutls_symtab_ios"'),
+            ])
+            # The archive already contains the OpenGL patch. Check it from the
+            # Wine tree itself so Git cannot use Madeira's outer worktree.
+            head = '    if git -C "$WINE_SRC" apply --reverse --check "$OPENGL_PATCH"'
+            tail = "    grep -q 'ios_wow_host_ptr( teb32 )'"
+            if text.count(head) != 1 or text.count(tail) != 1:
+                raise ValueError('Madeira OpenGL patch check changed')
+            start = text.index(head)
+            patches.append((text[start:text.index(tail, start)],
+                '    GIT_CEILING_DIRECTORIES="$REPO_ROOT" git -C "$WINE_SRC" apply --reverse --check "$OPENGL_PATCH" || exit 1\n'))
+
     elif name == 'wineserver':
         generated = OUTPUT / 'embedding/mach_ios.c'
         generated.parent.mkdir(parents=True, exist_ok=True)
@@ -260,6 +302,8 @@ def run_checked_recipe(name, env=None):
             if original != patched: source.write_text(patched)
         patches = [('R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"',
                     'R=' + shlex.quote(str(UPSTREAM)))]
+        if madeira_archive.required(UPSTREAM):
+            patches.append(('bash "$R/build/fex-patches/apply.sh"', ': # Applied in the pinned Nightly archive'))
     elif name == 'wine-i386':
         patches = [
             ('R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"', 'R=' + shlex.quote(str(UPSTREAM))),
@@ -307,7 +351,8 @@ def bootstrap():
 def build_native():
     """Build the upstream archives, including the absent cold-build server base."""
     verify_pin()
-    subprocess.run(['bash', str(UPSTREAM / 'build/fex-patches/apply.sh')], check=True)
+    if not madeira_archive.required(UPSTREAM):
+        subprocess.run(['bash', str(UPSTREAM / 'build/fex-patches/apply.sh')], check=True)
     subprocess.run(['bash', str(UPSTREAM / 'build/dxmt-patches/apply.sh')], check=True)
     run_checked_recipe('fex-arm64ec')
     def run(*args): subprocess.run(args, cwd=UPSTREAM, check=True)
@@ -317,7 +362,8 @@ def build_native():
     run('rustup', 'target', 'add', 'aarch64-apple-ios')
     run('bash', 'build/rppairing-ios/build.sh')
     run('bash', 'build/ffmpeg/build.sh')
-    run('bash', 'build/freetype-ios/build.sh')
+    subprocess.run(['bash', 'build/freetype-ios/build.sh'], cwd=UPSTREAM, check=True,
+                   env=dict(os.environ, FREETYPE_TAG=FREETYPE_PIN['tag']))
     run('cmake', '-S', 'FEX', '-B', 'FEX/build-ios', '-DCMAKE_SYSTEM_NAME=iOS',
         '-DCMAKE_SYSTEM_PROCESSOR=arm64', '-DCMAKE_OSX_ARCHITECTURES=arm64',
         '-DCMAKE_OSX_SYSROOT=iphoneos', '-DCMAKE_OSX_DEPLOYMENT_TARGET=18.0',
@@ -329,11 +375,14 @@ def build_native():
         '-DENABLE_VIXL_SIMULATOR=OFF', '-DENABLE_ZYDIS=OFF')
     run('cmake', '--build', 'FEX/build-ios', '--target', 'FEXCore', 'FEXCore_Base',
         'JemallocLibs', 'fmt', 'xxhash', 'cephes_128bit', 'softfloat_3e', '-j6')
-    wine = UPSTREAM / 'wine/build-macos'
-    wine.mkdir(exist_ok=True)
-    subprocess.run(['../configure', '--enable-win64', '--enable-archs=aarch64,arm64ec',
-                    '--without-x', '--without-freetype', '--disable-tests'], cwd=wine, check=True)
-    subprocess.run(['make', '-j6', 'include/all', 'tools/winebuild/winebuild', 'tools/widl/widl'], cwd=wine, check=True)
+    if madeira_archive.required(UPSTREAM):
+        run('bash', 'tools/build/build-wine.sh')
+    else:
+        wine = UPSTREAM / 'wine/build-macos'
+        wine.mkdir(exist_ok=True)
+        subprocess.run(['../configure', '--enable-win64', '--enable-archs=aarch64,arm64ec',
+                        '--without-x', '--without-freetype', '--disable-tests'], cwd=wine, check=True)
+        subprocess.run(['make', '-j6', 'include/all', 'tools/winebuild/winebuild', 'tools/widl/widl'], cwd=wine, check=True)
     for component in ('wineserver', 'ntdll-unix', 'win32u-unix'):
         run_checked_recipe(component)
     headers = UPSTREAM / 'build/dxmt-ios/shader-headers'
@@ -364,6 +413,19 @@ def build_native():
     text = text.replace(marker, '    if [ "$cpp" = dxbc_signature.cpp ]; then\n'
                         '        compile_cxx ' + shlex.quote(str(signature)) + ' "$name"\n'
                         '    else\n' + marker + '\n    fi')
+    if madeira_archive.required(UPSTREAM):
+        folder = UPSTREAM / 'dxmt/src/airconv/nt'
+        header = folder / 'dxbc_io_helper.hpp'
+        header.write_text(madeira_threads.apply_vertex_io_header(header.read_text()))
+        implementation = OUTPUT / 'embedding/dxbc_io_helper.cpp'
+        implementation.write_text(madeira_threads.apply_vertex_io((folder / 'dxbc_io_helper.cpp').read_text()))
+        original = 'compile_cxx "$DXMT_SRC/airconv/nt/dxbc_io_helper.cpp" dxbc_io_helper'
+        if text.count(original) != 1: raise ValueError('Madeira shader IO build recipe changed')
+        text = text.replace(original, 'compile_cxx ' + shlex.quote(str(implementation)) +
+                            ' dxbc_io_helper -iquote"$DXMT_SRC/airconv/nt"')
+        original = '$(git -C "$DXMT_ROOT" describe --always 2>/dev/null || echo unknown)'
+        if text.count(original) != 1: raise ValueError('Madeira DXMT version recipe changed')
+        text = text.replace(original, engine_pins.get('madeira')['dependencies']['dxmt'][:12])
     text = text.replace('INCLUDES="', 'INCLUDES="-iquote' + str(UPSTREAM / 'dxmt/src/airconv') + ' ', 1)
     marker = 'compile_objc "$DXMT_SRC/winemetal/unix/winemetal_unix.c" winemetal_unix'
     if text.count(marker) != 1: raise ValueError('Madeira Metal build recipe changed')
@@ -385,7 +447,7 @@ def build_native():
         members = subprocess.check_output(['xcrun', 'ar', '-t', str(UPSTREAM / 'app/Madeira' / name)], text=True).splitlines()
         if required not in members:
             raise ValueError('Missing required native archive member: ' + name + '/' + required)
-    run('bash', 'build/madeira-dock/build.sh', '--check')
+    madeira_components.build_dock(UPSTREAM)
 
 
 def file_digest(path):
@@ -405,6 +467,9 @@ def native_source_inventory():
         return inventory
     files, revisions = {}, {}
     modules = madeira_components.contract(UPSTREAM)
+    archived_files, archived_revisions = madeira_archive.file_modes(UPSTREAM) if madeira_archive.required(UPSTREAM) else ({}, {})
+    files.update({f'vendor/Madeira/{path}': mode for path, mode in archived_files.items()})
+    revisions.update({f'vendor/Madeira/{path}': revision for path, revision in archived_revisions.items()})
     def visit(repo, revision, required=False):
         label = repo.relative_to(ROOT).as_posix()
         revisions[label] = revision
@@ -420,6 +485,10 @@ def native_source_inventory():
             name = name.decode()
             if kind == 'commit':
                 child = (repo / name).relative_to(UPSTREAM).as_posix()
+                if child in (archived_revisions if madeira_archive.required(UPSTREAM) else {}):
+                    if archived_revisions[child] != blob:
+                        raise ValueError('Madeira archive revision does not match Git: ' + child)
+                    continue
                 required_child = child in ('FEX', 'wine', 'dxmt', 'madeira-dock',
                     'FEX/External/fmt', 'FEX/External/range-v3', 'FEX/External/rpmalloc',
                     'FEX/External/unordered_dense', 'FEX/External/vixl', 'FEX/External/xxhash',
@@ -435,7 +504,7 @@ def native_source_inventory():
     return {'schema': 1, 'files': files, 'revisions': revisions}
 
 
-def native_source_identity():
+def native_source_identity(source_entries=None):
     inventory = native_source_inventory()
     patches = {str(UPSTREAM.relative_to(ROOT) / component / name): payload for component in ('FEX', 'dxmt', 'madeira-dock')
                for name, payload in madeira_managed_patches.expected(UPSTREAM, component).items()} if (ROOT / '.git').exists() else {}
@@ -456,16 +525,20 @@ def native_source_identity():
                 value = hashlib.sha256(madeira_threads.apply_fex(patches.get(name, path.read_bytes()).decode()).encode()).hexdigest()
             elif name == 'vendor/Madeira/FEX/Source/Windows/ARM64EC/Module.cpp':
                 value = hashlib.sha256(madeira_threads.apply_fex_arm64ec(patches.get(name, path.read_bytes()).decode()).encode()).hexdigest()
+            elif madeira_archive.required(UPSTREAM) and name == 'vendor/Madeira/dxmt/src/airconv/nt/dxbc_io_helper.hpp':
+                value = hashlib.sha256(madeira_threads.apply_vertex_io_header(path.read_text()).encode()).hexdigest()
             else: value = hashlib.sha256(patches.get(name, path.read_bytes())).hexdigest()
             observed_mode = '100755' if path.stat().st_mode & 0o111 else '100644'
         else:
             raise ValueError('Missing native source file: ' + name)
         if mode not in ('100644', '100755', '120000'): raise ValueError('Invalid native source mode: ' + name)
         digest.update(json.dumps([name, observed_mode, value]).encode() + b'\n')
+        if source_entries is not None:
+            source_entries[name] = (observed_mode, value)
     return {'revisions': inventory['revisions'], 'trackedFiles': len(inventory['files']), 'sha256': digest.hexdigest()}
 
 
-def native_inputs():
+def native_inputs(source_entries=None):
     tools = compiler_tools()
     bison = tools['bison --version']
     words = bison['version'].splitlines()[0].split() if bison['version'] else []
@@ -478,13 +551,14 @@ def native_inputs():
                 ('build_native', build_native), ('bootstrap', bootstrap), ('toolchains', toolchains),
                 ('prepare_freetype', prepare_freetype), ('verify_pin', verify_pin),
                 ('native_source_inventory', native_source_inventory), ('native_source_identity', native_source_identity),
-                ('run_checked_recipe', run_checked_recipe), ('stage_crypto_libraries', stage_crypto_libraries))},
+                ('run_checked_recipe', run_checked_recipe), ('stage_crypto_libraries', stage_crypto_libraries),
+                ('stage_gnutls_symbol_generator', stage_gnutls_symbol_generator))},
             'files': {name: file_digest(ROOT / name) for name in (
-                'ci/madeira_managed_patches.py', 'ci/madeira_components.py', 'ci/runtime-inputs.json', 'ci/local_build_tools.py', 'ci/fetch-runtime-inputs.py', 'ci/engine_pins.py', 'ci/madeira_audio_volume.py', 'ci/madeira_threads.py',
+                'ci/madeira_archive.py', 'ci/madeira_managed_patches.py', 'ci/madeira_components.py', 'ci/runtime-inputs.json', 'ci/local_build_tools.py', 'ci/fetch-runtime-inputs.py', 'ci/engine_pins.py', 'ci/madeira_audio_volume.py', 'ci/madeira_threads.py',
                 'iridium/apps/ios/RuntimeBridge/IRAudioVolume.c', 'iridium/apps/ios/RuntimeBridge/IRAudioVolume.h',
                 'iridium/apps/ios/RuntimeBridge/IRWindowsThreads.c', 'iridium/apps/ios/RuntimeBridge/IRWindowsThreads.h',
                 'iridium/apps/ios/RuntimeBridge/IRWindowsMetal.h', 'iridium/apps/ios/RuntimeBridge/IRWindowsJITPool.h', 'iridium/apps/ios/RuntimeBridge/IRWindowsMetalEvents.h')},
-            'cryptoLibraries': list(CRYPTO_LIBRARIES), 'tools': tools, 'upstreamSources': native_source_identity()}
+            'cryptoLibraries': list(CRYPTO_LIBRARIES), 'tools': tools, 'upstreamSources': native_source_identity(source_entries)}
 
 
 def native_key(inputs):
@@ -511,6 +585,17 @@ def native_record_issues(saved, inputs, upstream):
     if not isinstance(saved, dict): return ['invalid_record: expected an object']
     if saved.get('schema') != 2 or isinstance(saved.get('schema'), bool) or saved.get('state') != 'complete':
         issues.append('incomplete_record: schema=' + repr(saved.get('schema')) + ' state=' + repr(saved.get('state')))
+    saved_inputs = saved.get('inputs')
+    if isinstance(saved_inputs, dict) and isinstance(saved_inputs.get('files'), dict):
+        name = 'ci/madeira_components.py'
+        prior = saved_inputs['files'].get(name)
+        current = inputs.get('files', {}).get(name)
+        # The exact Windows recipe extraction preserves the native compiler.
+        # Compare a legacy receipt against its original digest and complete key.
+        if (prior, current) == (
+                '5c635caa38f1b7201c7da6bf1ce77ad00bd7c8e0fc3bb60fc39bb2293a1710e8',
+                '9dd790e51ddebd04e5fa9e5f79bb718d5bd2975f6ceb96b9fd83308247d4f8c0'):
+            inputs = dict(inputs, files={**inputs['files'], name: prior})
     if saved.get('key') != native_key(inputs):
         issues.append('key_mismatch saved=' + repr(saved.get('key')) + ' current=' + native_key(inputs))
     def compare(old, new, label):
@@ -614,7 +699,8 @@ def validate_incremental_native(inputs, upstream=UPSTREAM):
 
 def native(reuse_only=False, incremental=False):
     verify_pin()
-    inputs = native_inputs()
+    source_before = {}
+    inputs = native_inputs(source_before)
     try:
         validate_native_reuse(inputs=inputs)
         return
@@ -645,8 +731,17 @@ def native(reuse_only=False, incremental=False):
         'arm64ec-windows/dockhost.exe', 'arm64ec-windows/dock-notices.txt',
         'arm64ec-windows/xtajit64.dll',
         'legal/LICENSES-rppairing-crates.txt')]
-    if native_inputs() != inputs:
-        raise ValueError('Native inputs changed during compilation; completion record not written')
+    source_after = {}
+    observed = native_inputs(source_after)
+    if observed != inputs:
+        groups = [name for name in sorted(inputs.keys() | observed.keys()) if inputs.get(name) != observed.get(name)]
+        changed = [name for name in sorted(source_before.keys() | source_after.keys())
+                   if source_before.get(name) != source_after.get(name)]
+        details = ', '.join(groups)
+        if changed:
+            details += '; changed files: ' + ', '.join(changed[:16])
+            if len(changed) > 16: details += f' and {len(changed) - 16} others'
+        raise ValueError('Native inputs changed during compilation; completion record not written: ' + details)
     saved = dict(schema=2, state='complete', key=native_key(inputs), inputs=inputs, completed=time.time(),
                  outputs={str(path.relative_to(UPSTREAM)): file_digest(path) for path in outputs})
     issues = native_record_issues(saved, inputs, UPSTREAM)

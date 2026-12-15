@@ -82,7 +82,39 @@ def api(repo, path):
         ['gh', 'api', f'repos/{repo}/{path}'], text=True, stderr=subprocess.PIPE, timeout=60))
 
 
-def verified_run(repo, revision, artifact):
+def pending_pr_matches(repo, run, revision, tree):
+    for ref in run.get('pull_requests') or []:
+        number = ref.get('number')
+        base = (ref.get('base') or {}).get('sha')
+        if (type(number) is not int or number < 1 or not re.fullmatch('[0-9a-f]{40}', base or '')
+                or (ref.get('head') or {}).get('sha') != revision):
+            continue
+        pull = api(repo, f'pulls/{number}')
+        merge = pull.get('merge_commit_sha') or ''
+        if (pull.get('state') != 'open' or (pull.get('head') or {}).get('sha') != revision
+                or (pull.get('base') or {}).get('sha') != base
+                or not re.fullmatch('[0-9a-f]{40}', merge)):
+            continue
+        commit = api(repo, f'git/commits/{merge}')
+        if ((commit.get('tree') or {}).get('sha') != tree
+                or [parent.get('sha') for parent in commit.get('parents', [])] != [base, revision]):
+            continue
+        # Guide-only checks issue no receipt. Unclear small diffs can run the
+        # full suite, so wait for those only when GitHub shows a code change.
+        count = pull.get('changed_files')
+        if type(count) is not int or count < 1:
+            continue
+        if count <= len(DOCS_ONLY):
+            files = api(repo, f'pulls/{number}/files')
+            if len(files) != count or all(
+                    item.get('status') == 'modified'
+                    and item.get('filename', '').encode() in DOCS_ONLY for item in files):
+                continue
+        return True
+    return False
+
+
+def verified_run(repo, revision, tree, artifact):
     runs = api(repo, 'actions/workflows/source-checks.yml/runs?head_sha=' + revision + '&per_page=100')['workflow_runs']
     pending = False
     for run in runs:
@@ -91,8 +123,8 @@ def verified_run(repo, revision, artifact):
                 or (run.get('head_repository') or {}).get('full_name') != repo):
             continue
         if run.get('status') != 'completed':
-            # A PR can be testing a different merge tree or selecting docs only.
-            pending |= run.get('event') != 'pull_request'
+            if not pending:
+                pending = run.get('event') != 'pull_request' or pending_pr_matches(repo, run, revision, tree)
             continue
         if run.get('conclusion') != 'success':
             continue
@@ -154,7 +186,7 @@ def main():
     deadline = time.monotonic() + 20 * 60
     try:
         while True:
-            run_id, pending = verified_run(repo, revision, artifact)
+            run_id, pending = verified_run(repo, revision, tree, artifact)
             if run_id:
                 print(f'Reusing passed host tests: https://github.com/{repo}/actions/runs/{run_id}', flush=True)
                 return

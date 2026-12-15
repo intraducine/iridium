@@ -72,8 +72,10 @@ App build logs include Xcode's build timing summary.
 
 Manual builds can reuse passed full host checks from a same-repository pull
 request when the PR head matches the build revision and the tested merge tree
-matches the build tree. The host tools must also match. Guide-only PRs do not
-produce full-suite receipts.
+matches the build tree. The host tools must also match. A manual build can wait
+up to 20 minutes for an eligible PR check already in progress. It runs the full
+suite if no verified result is available. Guide-only PRs do not produce
+full-suite receipts.
 
 Madeira compiler inputs are in `ci/madeira-frontend.py`. App staging, linking,
 and bundle checks live in `ci/madeira_app.py`, outside the compiler cache key.
@@ -133,6 +135,8 @@ generators, notices, and revision/component manifests. It supports builds withou
 pre-existing Git metadata. The Windows recipes fetch pinned public Git metadata
 when needed and retain the supplied source files. Xcode, Apple SDKs, network
 access for that metadata, and host toolchains remain external prerequisites.
+Madeira Nightly archives include the pinned ZIP dependencies and their applied
+patches. Rebuilds use these trees without fetching their original Git commits.
 Pairing Cargo dependencies use a relative vendored-source configuration.
 
 ## Replace native libraries

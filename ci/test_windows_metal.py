@@ -14,14 +14,22 @@ class WindowsMetalTests(unittest.TestCase):
     def test_only_vertex_interpolants_have_defined_finite_outputs(self):
         source = (ROOT / 'vendor/Madeira/dxmt/src/airconv/dxbc_signature.cpp').read_text()
         generated = madeira_threads.apply_vertex_outputs(source)
-        original = 'ctx.epilogue >> pop_output_reg(reg, mask, assigned_index);'
-        filled = original.replace('pop_output_reg(', 'ir_pop_vertex_output(')
+        if '.user = sig.consistentAttributeName(),' in source:
+            original = 'return io.PopulateOutput(reg, mask, ret, assigned_index);'
+            filled = 'return io.PopulateOutputFill(reg, mask, ret, assigned_index, true);'
+            helper = ROOT / 'vendor/Madeira/dxmt/src/airconv/nt/dxbc_io_helper.cpp'
+            self.assertIn('if (sanitize && scalar->isFloatTy())', madeira_threads.apply_vertex_io(helper.read_text()))
+            semantic = 'sig.consistentAttributeName()'
+        else:
+            original = 'ctx.epilogue >> pop_output_reg(reg, mask, assigned_index);'
+            filled = original.replace('pop_output_reg(', 'ir_pop_vertex_output(')
+            semantic = 'sig.fullSemanticString()'
         self.assertEqual(generated.count(original), source.count(original) - 1)
         self.assertEqual(generated.count(filled), source.count(filled) + 1)
         self.assertEqual(generated[generated.index('void handle_signature_ps('):],
                          source[source.index('void handle_signature_ps('):])
         with self.assertRaises(ValueError):
-            madeira_threads.apply_vertex_outputs(source.replace('.user = sig.fullSemanticString(),', '.user = "changed",'))
+            madeira_threads.apply_vertex_outputs(source.replace(f'.user = {semantic},', '.user = "changed",'))
 
     def test_owned_api_adaptation_and_pin_changes(self):
         source = (ROOT / 'vendor/Madeira/dxmt/src/winemetal/unix/winemetal_unix.c').read_text()
@@ -30,7 +38,7 @@ class WindowsMetalTests(unittest.TestCase):
         self.assertIn('ir_metal_acquire((id)params->ret_pso)', generated)
         self.assertIn('ir_metal_acquire(*obj)', generated)
         self.assertIn('ir_metal_release(*obj)', generated)
-        for changed in [source.replace('_MTLDevice_newBuffer(void', '_MTLDevice_newBufferV2(void', 1),
+        for changed in [source.replace('_MTLDevice_newBuffer', '_MTLDevice_newBufferV2', 1),
                         source.replace('  [*obj release];', '  [(id)*obj release];', 1),
                         source + '\nstatic NTSTATUS\n_MTLDevice_newOther(void *obj) {\n}\n']:
             with self.assertRaises(ValueError): madeira_threads.apply_metal(changed, HEADER)

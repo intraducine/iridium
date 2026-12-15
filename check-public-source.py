@@ -64,6 +64,13 @@ def source_files(root):
             elif path.is_file(): yield path
     else:
         yield from root.rglob('*')
+    if root == ROOT / 'vendor/Madeira':
+        sys.path.insert(0, str(ROOT / 'ci'))
+        import madeira_archive
+        if madeira_archive.ARCHIVE and madeira_archive.archive_path(root).exists():
+            files, _ = madeira_archive.file_modes(root)
+            for name in files:
+                yield root / name
 
 def scan(path):
     relative = path.relative_to(ROOT)

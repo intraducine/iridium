@@ -13,7 +13,9 @@ import subprocess
 import sys
 
 import engine_pins
+import madeira_archive
 import madeira_components
+import madeira_openal
 
 # The hyphenated filename remains the supported compiler CLI.
 compiler = importlib.import_module('madeira-frontend')
@@ -387,7 +389,10 @@ def check_bundle(app):
 
     import stikjit_frontend
     stikjit_frontend.verify(app / "Frameworks/StikJIT.framework")
-    receipts = madeira_components.verify(UPSTREAM, app, compiler_identity())
+    sdk = compiler_identity()
+    receipts = madeira_components.verify(UPSTREAM, app, sdk)
+    if madeira_archive.required(UPSTREAM):
+        receipts['openal'] = madeira_openal.verify(UPSTREAM, app, sdk)
     import madeira_session
     madeira_session.verify(app / 'aarch64-windows')
     return receipts
@@ -402,6 +407,8 @@ def app(reuse_psp):
     if not reuse_psp:
         subprocess.run([sys.executable, str(ROOT / 'ci/build-ppsspp-native.py'),
                         '--output', str(PSP_OUTPUT), '--sdk', 'iphoneos'], check=True)
+    if madeira_archive.required(UPSTREAM):
+        madeira_openal.build(UPSTREAM, compiler_identity())
     prepare()
     command = ['xcodebuild', '-showBuildTimingSummary', '-project', str(OUTPUT / 'app/Madeira.xcodeproj'),
                '-scheme', 'Iridium', '-configuration', 'Debug', '-destination', 'generic/platform=iOS',

@@ -53,6 +53,7 @@ struct Tracker {
  int protects{},invalidations{},unmaps{};
  void HandleMemoryProtectionNotification(uint64_t,uint64_t,ULONG){protects++;}
  void InvalidateAlignedInterval(uint64_t,uint64_t,bool){invalidations++;}
+ void HandleDataSectionUnmap(uint64_t){}
  std::pair<uint64_t,size_t> InvalidateContainingSection(uint64_t,bool){unmaps++;return {1,1};}
 };
 static Tracker tracker;
@@ -61,6 +62,7 @@ static std::atomic<bool> ProcessTerminating{false};
 static int image_unmaps;
 static void HandleImageUnmap(uint64_t,size_t){image_unmaps++;}
 static std::recursive_mutex ThreadCreationMutex;
+[[maybe_unused]] static bool IosFlushUnderOwnLock(){return false;}
 ''' + area + r'''
 static ThreadCPUArea GetCPUArea(){return ThreadCPUArea(NtCurrentTeb());}
 ''' + '\n'.join(functions) + r'''
@@ -499,6 +501,7 @@ typedef uintptr_t ULONG_PTR;
 typedef void *HANDLE;
 #define WINAPI
 #define TRACE(...) ((void)0)
+#define WritePointerRelease(p,v) (*(p)=(v))
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 static int ios_sync_lean;
 static LONG InterlockedCompareExchange(LONG*p,LONG value,LONG expected){return __sync_val_compare_and_swap(p,expected,value);}
@@ -517,7 +520,7 @@ static void keep_shared_teb(void *ptr,size_t total,int wow){
 ''' + resident + r'''
 }
 static void *reuse_teb(void ***p_next_free_teb){
- void *ptr=0;const size_t teb_size=64;
+ void *ptr=0;const size_t __attribute__((unused)) teb_size=64, ios_teb_size=64;
 ''' + cached + r'''
  return ptr;
 }
@@ -572,6 +575,10 @@ int main(void){
         lookup = source[start:source.index('/* A 32-bit program', start)]
         start = source.index('static WINDOWPROC *get_winproc_ptr(')
         allocate = source[start:source.index('/**********************************************************************', start)]
+        if 'MAKE_WNDPROC(index)' in source:
+            begin = source.index('WNDPROC alloc_winproc( WNDPROC func, BOOL ansi )')
+            allocate += source[begin:source.index('\n}', begin) + 2]
+
         start = source.index('NTSTATUS WINAPI NtUserInitializeClientPfnArrays(')
         initialize = source[start:source.index('\n}', start) + 2]
         fixture = r'''
@@ -587,6 +594,7 @@ typedef struct {WNDPROC procA,procW;} WINDOWPROC;
 #define NTUSER_NB_PROCS 2
 #define MAX_WINPROCS 5
 #define WINPROC_HANDLE 0xffffu
+#define MAKE_WNDPROC(i) ((WNDPROC)(0xffff0000u | (UINT)(i)))
 #define WINPROC_PROC16 ((WINDOWPROC*)1)
 #define WINAPI
 #define LOWORD(x) ((x)&0xffff)
@@ -623,6 +631,9 @@ int main(void){
  assert(alloc_winproc_ptr(0x789,1)==parent);return 0;
 }
 '''
+        if 'MAKE_WNDPROC(index)' in source:
+            fixture = fixture.replace('proc_to_handle(parent)', 'alloc_winproc(0x123,1)')
+            fixture = fixture.replace('proc_to_handle(child)', 'alloc_winproc(0x456,1)')
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)
             (path / 'main.c').write_text(fixture)
@@ -737,7 +748,10 @@ return 0;}
 #define FD_CACHE_ENTRIES 2
 #define FD_CACHE_BLOCK_SIZE 4
 #define FD_TYPE_INVALID 1
-union fd_cache_entry {struct {int fd,type;}s;};
+union fd_cache_entry {int64_t data;struct {int fd,type;}s;};
+#define IMAGE_FILE_MACHINE_I386 0x14c
+static __attribute__((unused)) int64_t interlocked_xchg64(int64_t *p,int64_t value){return __atomic_exchange_n(p,value,__ATOMIC_SEQ_CST);}
+static __attribute__((unused)) int ios_peb_is_dead(void *p){(void)p;return 0;}
 static void *current;
 static void *ios_jit_current_peb(void){return current;}
 static void ios_inproc_cache_release(void*p){(void)p;}
@@ -1304,7 +1318,11 @@ int main(void){pthread_t thread;assert(ir_windows_threads_begin());assert(ir_win
             source = (ROOT / 'vendor/Madeira/build/ntdll-unix' / name).read_text()
             result = madeira_threads.apply(source, name, 'IRWindowsThreads.h')
             self.assertEqual(result.count('ir_windows_pthread_create('), 1)
-            self.assertEqual(result.count('pthread_join('), source.count('pthread_join('))
+            if '#define nb_threads (*ios_nb_threads_cur())' in source:
+                self.assertIn('ios_ea_reap_exited_thread( get_thread_data() );', result)
+                self.assertNotIn('InterlockedExchangePointer( &prev_data', result)
+            else:
+                self.assertEqual(result.count('pthread_join('), source.count('pthread_join('))
             self.assertEqual(result.count('pthread_detach('), source.count('pthread_detach('))
             for changed in (source.replace('pthread_create(', 'changed_create('), source + source):
                 with self.assertRaisesRegex(ValueError, 'guest thread creation changed'):
@@ -1365,13 +1383,21 @@ int main(void){
     def test_process_thread_counts_are_isolated_and_exit_is_counted_once(self):
         source = (ROOT / 'vendor/Madeira/build/ntdll-unix/thread_ios.c').read_text()
         patched = madeira_threads.apply(source, 'thread_ios.c', 'unused.h')
-        begin = patched.index('#define nb_threads ')
+        nightly = '#define nb_threads (*ios_nb_threads_cur())' in patched
+        begin = patched.index('static LONG nb_threads = 1;' if nightly else '#define nb_threads ')
         accounting = patched[begin:patched.index('\nstatic inline int get_unix_exit_code', begin)]
         server = madeira_threads.apply_process_server((ROOT / 'vendor/Madeira/build/ntdll-unix/server_ios.c').read_text())
-        begin = server.index('LONG *ios_process_thread_count_ptr(void)')
-        accessors = server[begin:server.index('/* Master socket for the CURRENT', begin)]
+        if nightly:
+            begin = server.index('LONG *ios_nb_threads_ptr(void)')
+            accessors = server[begin:server.index('\n}', begin) + 2]
+            accessors += '\nvoid *ios_session_peb_get(void){return (void *)3;}\n'
+        else:
+            begin = server.index('LONG *ios_process_thread_count_ptr(void)')
+            accessors = server[begin:server.index('/* Master socket for the CURRENT', begin)]
         begin = server.index('static void ios_register_proc_socket(void *peb_id, int fd)')
         registration = server[begin:server.index('\n}', begin) + 2]
+        if nightly:
+            registration = '#define IOS_PROC_SLOT_CLAIMED ((void *)1)\n' + registration
         fixture = r'''
 #include <assert.h>
 #include <pthread.h>
@@ -1421,6 +1447,15 @@ int main(void){
  return 0;
 }
 '''
+        if nightly:
+            fixture = '#define WINE_IOS 1\n#include <stdlib.h>\n#include <string.h>\n' + fixture
+            marker = 'static int ios_proc_socket_index(void){return process_index;}'
+            fixture = fixture.replace(marker, marker + '\nstatic void *ios_jit_current_peb(void){return process_index < 0 ? NULL : ios_proc_sockets[process_index].peb;}')
+            fixture = fixture.replace('LONG threads;TEB *previous_teb;', 'LONG nb_threads;')
+            fixture = fixture.replace('static void *end_thread', '#undef nb_threads\nstatic void *end_thread')
+            fixture = fixture.replace('.threads', '.nb_threads').replace(' && !ios_proc_sockets[i].previous_teb', '')
+            fixture = fixture.replace('ios_process_thread_count_ptr()', 'ios_nb_threads_cur()')
+            fixture = '\n'.join(line for line in fixture.splitlines() if 'ios_process_previous_teb_ptr()' not in line)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)
             (path / 'main.c').write_text(fixture)
@@ -1455,6 +1490,8 @@ struct ios_child_args {int socketfd,unixdir;char **argv;int argc;struct {int ima
 void ios_child_boot_unlock(void){}
 static void ios_child_slot_release(int slot){assert(slot==0);atomic_fetch_add(&released,1);}
 static void ios_wow_window_release_current(void){}
+static __attribute__((unused)) int ios_child_fail_exit_on(void){return 0;}
+void ios_unix_fatal_exit(int status,const char *why){(void)why;_Exit(status);}
 static void wine_ios_child_main(int mode,char **argv,int fd){
  (void)argv;(void)fd;
  if(mode==1)longjmp(wine_ios_exit_jmpbuf,1);

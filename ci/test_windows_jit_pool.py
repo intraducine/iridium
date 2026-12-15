@@ -22,7 +22,8 @@ class WindowsJITPoolTests(unittest.TestCase):
         original = (ROOT / 'vendor/Madeira/build/ntdll-unix/virtual_ios.c').read_text()
         source = madeira_threads.apply_virtual(original)
         self.assertIn(str(HEADER), source)
-        self.assertEqual(source.count('ios_pool_alloc_image(image_base, image_size, alloc_size,'), 2)
+        expected_sites = 3 if 'ios_pool_alloc_range_vm(' in original else 2
+        self.assertEqual(source.count('ios_pool_alloc_image(image_base, image_size, alloc_size,'), expected_sites)
         self.assertIn('ir_windows_image_note(off, alloc_size, ios_jit_current_peb(), ir_windows_session_epoch())', source)
         retirement = source[source.index('void ios_jit_reclaim_process('):source.index('static void clear_arm64ec_range( const void *addr, size_t size )\n{')]
         self.assertLess(retirement.index('clear_arm64ec_range('), retirement.index('ir_windows_image_retire('))

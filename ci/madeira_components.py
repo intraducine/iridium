@@ -4,84 +4,25 @@ import importlib.util
 import inspect
 import json
 import os
-import re
 from pathlib import Path
 import shutil
 import shlex
-import struct
 import subprocess
 import tempfile
 
+import madeira_archive
+
 EXTRA = ('windows', 'moltenvk', 'zink', 'mesa-d3d12', 'vulkan-pe', 'kosmickrisp')
 
+# Wine 11.22 builds these modules for i386 only. The pinned Madeira farm
+# supplies x64 builds for its ARM64EC runtime.
+NIGHTLY_ARM64EC_X64_DLLS = (
+    'crtdll.dll', 'd3d8.dll', 'd3dim.dll', 'd3dim700.dll', 'dmband.dll',
+    'dmcompos.dll', 'dmime.dll', 'dmscript.dll', 'dmstyle.dll', 'dplay.dll',
+    'dplayx.dll', 'dpwsockx.dll', 'msvcp70.dll', 'msvcp71.dll', 'msvcr70.dll',
+    'msvcr71.dll', 'msvcrt20.dll', 'msvcrt40.dll', 'olepro32.dll',
+)
 
-def strip_pe_symbols(data, objcopy):
-    if len(data) < 64 or data[:2] != b'MZ':
-        return data
-    pe = struct.unpack_from('<I', data, 60)[0]
-    if pe < 64 or pe + 26 > len(data) or data[pe:pe + 4] != b'PE\0\0':
-        return data
-    sections = struct.unpack_from('<H', data, pe + 6)[0]
-    fields = pe + 12
-    symbols, count = struct.unpack_from('<II', data, fields)
-    optional_size = struct.unpack_from('<H', data, pe + 20)[0]
-    directories = {0x10b: 96, 0x20b: 112}.get(struct.unpack_from('<H', data, pe + 24)[0])
-    if directories is None or optional_size < directories + 5 * 8:
-        return data
-    optional_end = pe + 24 + optional_size
-    certificate = pe + 24 + directories + 4 * 8
-    strings = symbols + count * 18
-    section_end = optional_end + sections * 40
-    if not sections or not count or symbols < section_end or strings + 4 > len(data):
-        return data
-    # Keep Authenticode and images whose loader can require a nonzero PE checksum.
-    checksum = pe + 24 + 64
-    if any(data[certificate:certificate + 8]) or any(data[checksum:checksum + 4]):
-        return data
-    for section in range(optional_end, section_end, 40):
-        raw_size, raw_offset, _, _, relocations, lines = struct.unpack_from('<IIIIHH', data, section + 16)
-        # Long section names use the COFF string table.
-        if (data[section:section + 1] == b'/' or raw_offset + raw_size > symbols
-                or relocations or lines):
-            return data
-    length = struct.unpack_from('<I', data, strings)[0]
-    if length < 4 or strings + length > len(data) or any(data[strings + length:]):
-        return data
-
-    result = subprocess.run([objcopy, '--strip-all', '-', '-'], input=data, capture_output=True)
-    stripped = result.stdout
-    # Keep every original byte before the tables except the two COFF symbol fields.
-    if (result.returncode or not symbols <= len(stripped) < len(data)
-            or stripped[:fields] != data[:fields] or stripped[fields:fields + 8] != bytes(8)
-            or stripped[fields + 8:symbols] != data[fields + 8:symbols] or any(stripped[symbols:])):
-        return data
-    return stripped
-
-
-def trim_windows_symbols(upstream, paths):
-    objcopy = upstream / 'toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/llvm-objcopy'
-    saved = 0
-    for path in paths:
-        if path.is_symlink() or path.suffix.lower() not in ('.dll', '.exe', '.drv'):
-            continue
-        original = path.read_bytes()
-        stripped = strip_pe_symbols(original, objcopy)
-        if stripped is original:
-            continue
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-        try:
-            temporary.write_bytes(stripped)
-            shutil.copymode(path, temporary)
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-        saved += len(original) - len(stripped)
-    print(f'Removed {saved:,} bytes of Windows symbol tables.')
-
-
-def windows_symbol_recipe():
-    return ''.join(inspect.getsource(fn) for fn in (strip_pe_symbols, trim_windows_symbols)).encode()
 
 
 def contract(upstream):
@@ -90,12 +31,27 @@ def contract(upstream):
     spec.loader.exec_module(module)
     if 'windows' in module.CONTRACT:
         module.CONTRACT['windows']['inputs'].append('build/gog-galaxy-service/**')
+        if madeira_archive.required(upstream):
+            module.CONTRACT['windows']['prebuilt'].extend('arm64ec-windows/' + name for name in NIGHTLY_ARM64EC_X64_DLLS)
         upstream_key = module.input_key
 
         def input_key(name, sdk):
             key = upstream_key(name, sdk)
             if name == 'windows':
-                return hashlib.sha256(key.encode() + windows_symbol_recipe()).hexdigest()
+                from madeira_windows_recipes import windows_symbol_recipe
+
+                key = hashlib.sha256(key.encode() + windows_symbol_recipe()).hexdigest()
+            if madeira_archive.required(upstream):
+                from madeira_windows_recipes import (build_recipe, nightly_kosmickrisp_mesa,
+                                                      stage_nightly_graphics_recipe, stage_nightly_windows_recipes)
+
+                key = hashlib.sha256(key.encode() + madeira_archive.ARCHIVE['sha256'].encode()
+                                     + inspect.getsource(build_recipe).encode()
+                                     + inspect.getsource(stage_nightly_windows_recipes).encode()).hexdigest()
+                if name in ('zink', 'kosmickrisp'):
+                    key = hashlib.sha256(key.encode()
+                                         + inspect.getsource(stage_nightly_graphics_recipe).encode()
+                                         + inspect.getsource(nightly_kosmickrisp_mesa).encode()).hexdigest()
             return key
 
         module.input_key = input_key
@@ -134,68 +90,25 @@ def unsigned_digest(path):
         return hashlib.sha256(copy.read_bytes()).hexdigest()
 
 
-def prepare_source_metadata(upstream):
-    """Restore recipe Git metadata after source archive extraction, without checking out files."""
-    root = upstream.parents[1]
-    if (root / '.git').exists(): return
-    revisions = json.loads((root / 'SOURCE-REVISIONS.json').read_text())
-    pins = json.loads((root / 'UPSTREAM-SOURCES.json').read_text())['frontend_runtime']
-    sources = [(upstream, pins['upstream'], pins['revision'])]
-    inventory = json.loads((upstream / 'iridium-runtime-sources.json').read_text())
-    for item in inventory.get('gitSources', []):
-        name = item['path']
-        path = root / name
-        if not path.resolve().is_relative_to(upstream.resolve()) or revisions.get(name) != item['revision']:
-            raise ValueError('Invalid graphics source metadata: ' + name)
-        sources.append((path, item['url'], item['revision']))
-    def metadata(repo, url, revision):
-        if (repo / '.git').exists(): return
-        if not repo.is_dir() or not re.fullmatch('[0-9a-f]{40}', revision) or not url.startswith('https://'):
-            raise ValueError('Invalid runtime source checkout: ' + str(repo))
-        subprocess.run(['git', '-C', str(repo), 'init', '-q'], check=True)
-        subprocess.run(['git', '-C', str(repo), 'fetch', '--depth', '1', url, revision], check=True)
-        # Mixed reset changes only the index and HEAD. Replacement source files stay intact.
-        subprocess.run(['git', '-C', str(repo), 'reset', '--mixed', revision], check=True, stdout=subprocess.DEVNULL)
-    while sources:
-        repo, url, revision = sources.pop(0)
-        metadata(repo, url, revision)
-        config = repo / '.gitmodules'
-        if not config.is_file(): continue
-        rows = subprocess.check_output(['git', 'config', '-f', str(config), '--get-regexp', r'^submodule\..*\.path$'], text=True)
-        for row in rows.splitlines():
-            key, path = row.split(' ', 1)
-            child = repo / path
-            name = child.relative_to(root).as_posix()
-            if name not in revisions: continue
-            url = subprocess.check_output(['git', 'config', '-f', str(config), '--get', key.removesuffix('.path') + '.url'], text=True).strip()
-            sources.append((child, url, revisions[name]))
-
-
-def build_recipe(upstream, name, env):
-    script = (upstream / 'tools/build/build-runtime-component.sh').read_text()
-    replacements = {
-        'ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"': 'ROOT=' + shlex.quote(str(upstream)),
-        '[ ${#deps[@]} -eq 0 ] || brew install "${deps[@]}"':
-            'for dep in "${deps[@]}"; do brew list --versions "$dep" >/dev/null 2>&1 || brew install "$dep"; done',
-        'git -C "$ROOT" submodule update --init --recursive wine dxmt FEX':
-            'git -C "$ROOT" submodule update --init wine dxmt FEX\n'
-            '    git -C "$ROOT/FEX" submodule update --init External/fmt External/range-v3 External/rpmalloc '
-            'External/unordered_dense External/vixl External/xxhash Source/Common/cpp-optparse\n'
-            '    git -C "$ROOT/dxmt" submodule update --init --recursive',
-        'xcodebuild -downloadComponent MetalToolchain':
-            'xcrun --sdk iphoneos --find metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain',
+def build_dock(upstream):
+    if not madeira_archive.required(upstream):
+        subprocess.run(['bash', 'build/madeira-dock/build.sh', '--check'], cwd=upstream, check=True)
+        return
+    script = (upstream / 'build/madeira-dock/build.sh').read_text()
+    markers = {
+        'DIR="$(cd "$(dirname "$0")" && pwd)"': 'DIR=' + shlex.quote(str(upstream / 'build/madeira-dock')),
+        'bash "$REPO_ROOT/build/dock-patches/apply.sh"': ': # Applied in the pinned Nightly archive',
+        '$(git -C "$SRC" rev-parse HEAD 2>/dev/null || echo unknown)': madeira_archive.SOURCE['dependencies']['madeira-dock'],
     }
-    for old, new in replacements.items():
-        if script.count(old) != 1: raise ValueError('Madeira component bootstrap changed: ' + old)
+    for old, new in markers.items():
+        if script.count(old) != 1: raise ValueError('Madeira Dock recipe changed: ' + old)
         script = script.replace(old, new)
-    if name == 'windows':
-        script += '\nGOG_CC="$ROOT/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/aarch64-w64-mingw32-clang" bash "$ROOT/build/gog-galaxy-service/build.sh"\n'
-    # Installers may read stdin; keep it separate from the remaining shell program.
-    subprocess.run(['bash', '-c', script, '--', name], stdin=subprocess.DEVNULL, text=True,
-                   cwd=upstream, env=env, check=True)
+    subprocess.run(['bash', '-c', script, '--', '--check'], cwd=upstream, check=True)
 
 
 def build(upstream, sdk):
+    from madeira_windows_recipes import build_recipe, prepare_source_metadata, trim_windows_symbols
+
     prepare_source_metadata(upstream)
     module = contract(upstream)
     for name in EXTRA:

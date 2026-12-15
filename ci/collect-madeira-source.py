@@ -12,9 +12,13 @@ import tarfile
 import tempfile
 import ppsspp_atlas_resources as atlas
 import madeira_app
+import madeira_archive
+import madeira_windows_recipes
+import madeira_openal
 
 ROOT = Path(__file__).resolve().parents[1]
-FREETYPE_REVISION = engine_pins.get('madeira')['buildDependencies']['freetype']['revision']
+FREETYPE_PIN = engine_pins.get('madeira')['buildDependencies']['freetype']
+FREETYPE_REVISION = FREETYPE_PIN['revision']
 
 
 def load(name, filename):
@@ -51,6 +55,7 @@ def binary_component(name):
                 'gl/libOSMesa.dylib': 'Mesa Zink', 'gl/libvulkan_kosmickrisp.dylib': 'Mesa KosmicKrisp',
                 'compat/love/lua51.dll': 'LuaJIT', 'x86_64-opengl/dxil.dll': 'Microsoft DirectX Shader Compiler'}
     if name in graphics: return graphics[name]
+    if name in madeira_openal.FILES and p.suffix == '.dll': return 'OpenAL Soft'
     if p.parent.as_posix() == 'x86_64-opengl' and p.suffix == '.dll': return 'Mesa D3D12 OpenGL'
     if p.parent.as_posix() == 'vulkan/arm64ec-windows':
         if p.name.startswith('dxvk-'): return 'DXVK'
@@ -127,11 +132,38 @@ def snapshot(repo, destination, revisions, *, source_root=None, madeira_outputs=
                  madeira_outputs=madeira_outputs)
 
 
+def snapshot_madeira_zip_sources(stage, revisions):
+    """Collect build inputs that are present in the ZIP but lack Git worktrees."""
+    upstream = build.UPSTREAM
+    if not madeira_archive.required(upstream):
+        return
+    # collect() has already checked these files against the pinned ZIP and its
+    # managed adapters. Copy only that inventory, excluding all build outputs.
+    files, source_revisions = madeira_archive.file_modes(upstream)
+    prefix = upstream.relative_to(ROOT)
+    for name, revision in source_revisions.items():
+        label = (prefix / name).as_posix()
+        if label in revisions and revisions[label] != revision:
+            raise ValueError('Conflicting Madeira source revision: ' + label)
+    for name, mode in files.items():
+        source = upstream / name
+        target = stage / prefix / name
+        if not target.resolve().is_relative_to(stage.resolve()) or any(
+                part.is_symlink() for part in (target, *target.parents)
+                if part.is_relative_to(stage)):
+            raise ValueError('Madeira ZIP source destination escapes staging: ' + name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with source.open('rb') as original, target.open('xb') as output:
+            shutil.copyfileobj(original, output)
+        target.chmod(int(mode, 8) & 0o777)
+    revisions.update({(prefix / name).as_posix(): revision for name, revision in source_revisions.items()})
+
+
 def snapshot_freetype(destination, revisions, *, source_root=None):
     repo = build.UPSTREAM / 'research/freetype'
     # Restored native archives skip the compiler step that normally clones this source.
     if not repo.exists():
-        subprocess.run(['git', 'clone', '--depth', '1', '--branch', 'VER-2-13-3',
+        subprocess.run(['git', 'clone', '--depth', '1', '--branch', FREETYPE_PIN['tag'],
                         'https://github.com/freetype/freetype.git', str(repo)], check=True)
     revision = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
     if revision != FREETYPE_REVISION: raise ValueError('Unexpected FreeType revision')
@@ -174,6 +206,11 @@ def collect_graphics_sources(stage, revisions):
             subprocess.run(['bash', str(repo / 'fetchDependencies'), '--none'], cwd=repo, check=True)
         snapshot(repo, stage / repo.relative_to(ROOT), revisions, source_root=stage)
         git_sources.append({'path': repo.relative_to(ROOT).as_posix(), 'url': url})
+    if madeira_archive.required(build.UPSTREAM):
+        openal = madeira_openal.source_path(build.UPSTREAM)
+        checkout(openal, madeira_openal.URL, madeira_openal.REVISION)
+        snapshot(openal, stage / openal.relative_to(ROOT), revisions, source_root=stage)
+        git_sources.append({'path': openal.relative_to(ROOT).as_posix(), 'url': madeira_openal.URL})
     # fetchDependencies pins MoltenVK's sibling source trees and its versions file.
     external = repos[0] / 'External'
     for repo in sorted(external.iterdir()):
@@ -183,17 +220,21 @@ def collect_graphics_sources(stage, revisions):
             git_sources.append({'path': repo.relative_to(ROOT).as_posix(), 'url': url})
     cache = toolchains / 'mesa-d3d12'
     graphics = toolchains / 'graphics'
-    archives = [graphics / 'mesa-25.0.7.tar.xz', graphics / 'mesa-26.2.4.tar.xz', cache / 'mesa-26.2.4.tar.xz',
-        cache / 'dxc_2026_09_29.zip', cache / 'zlib-1.3.1.tar.gz', cache / 'zlib_1.3.1-1_patch.zip']
-    headers = build.UPSTREAM / 'build/mesa-d3d12/work/mesa-26.2.4/subprojects/DirectX-Headers-1.0'
     mesa_recipe = (build.UPSTREAM / 'build/mesa-d3d12/build.sh').read_text()
+    d3d12_mesa = variable(mesa_recipe, 'MESA_VERSION')
+    d3d12_digest = variable(mesa_recipe, 'MESA_SHA256')
+    kk_mesa, kk_digest = (madeira_windows_recipes.nightly_kosmickrisp_mesa(build.UPSTREAM)
+                         if madeira_archive.required(build.UPSTREAM) else (d3d12_mesa, d3d12_digest))
+    archives = [graphics / 'mesa-25.0.7.tar.xz', graphics / f'mesa-{kk_mesa}.tar.xz', cache / f'mesa-{d3d12_mesa}.tar.xz',
+        cache / 'dxc_2026_09_29.zip', cache / 'zlib-1.3.1.tar.gz', cache / 'zlib_1.3.1-1_patch.zip']
+    headers = build.UPSTREAM / f'build/mesa-d3d12/work/mesa-{d3d12_mesa}/subprojects/DirectX-Headers-1.0'
     checkout(headers, variable(mesa_recipe, 'DXHEADERS_URL'), variable(mesa_recipe, 'DXHEADERS_COMMIT'))
     snapshot(headers, stage / headers.relative_to(ROOT), revisions, source_root=stage)
     git_sources.append({'path': headers.relative_to(ROOT).as_posix(), 'url': 'https://github.com/microsoft/DirectX-Headers.git'})
     sources = [
         ('https://archive.mesa3d.org/mesa-25.0.7.tar.xz', '592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6'),
-        ('https://archive.mesa3d.org/mesa-26.2.4.tar.xz', variable(mesa_recipe, 'MESA_SHA256')),
-        ('https://archive.mesa3d.org/mesa-26.2.4.tar.xz', variable(mesa_recipe, 'MESA_SHA256')),
+        (f'https://archive.mesa3d.org/mesa-{kk_mesa}.tar.xz', kk_digest),
+        (f'https://archive.mesa3d.org/mesa-{d3d12_mesa}.tar.xz', d3d12_digest),
         (variable(mesa_recipe, 'DXC_URL'), variable(mesa_recipe, 'DXC_SHA256')),
         (variable(mesa_recipe, 'ZLIB_URL'), variable(mesa_recipe, 'ZLIB_SHA256')),
         (variable(mesa_recipe, 'ZLIB_PATCH_URL'), variable(mesa_recipe, 'ZLIB_PATCH_SHA256'))]
@@ -267,6 +308,7 @@ def collect(app, output, maps):
         stage = Path(folder) / 'iridium'
         revisions = {}
         snapshot(ROOT, stage, revisions, madeira_outputs=madeira_outputs)
+        snapshot_madeira_zip_sources(stage, revisions)
         freetype = build.UPSTREAM / 'research/freetype'
         snapshot_freetype(stage / freetype.relative_to(ROOT), revisions, source_root=stage)
         # Locked published inputs are shared with local builds, not local signing files.

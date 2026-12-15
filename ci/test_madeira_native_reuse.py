@@ -59,7 +59,7 @@ def source_fixture():
         freetype = upstream / 'research/freetype'; freetype.mkdir(parents=True)
         freetype_revision = commit(freetype, ['freetype.c'])
         (root / 'ci').mkdir()
-        for name in ('madeira_components.py', 'madeira_managed_patches.py', 'runtime-inputs.json', 'local_build_tools.py', 'fetch-runtime-inputs.py', 'engine_pins.py'):
+        for name in ('madeira_archive.py', 'madeira_components.py', 'madeira_managed_patches.py', 'runtime-inputs.json', 'local_build_tools.py', 'fetch-runtime-inputs.py', 'engine_pins.py'):
             (root / 'ci' / name).write_bytes((build.ROOT / 'ci' / name).read_bytes())
         for name in ('ci/madeira_audio_volume.py', 'ci/madeira_threads.py',
                      'iridium/apps/ios/RuntimeBridge/IRAudioVolume.c', 'iridium/apps/ios/RuntimeBridge/IRAudioVolume.h',
@@ -80,6 +80,31 @@ def source_fixture():
 
 
 class NativeReuseTests(unittest.TestCase):
+    def test_native_recipe_split_retains_legacy_receipt_and_output_checks(self):
+        name = 'ci/madeira_components.py'
+        before = fixture_inputs()
+        before['files'][name] = '5c635caa38f1b7201c7da6bf1ce77ad00bd7c8e0fc3bb60fc39bb2293a1710e8'
+        after = copy.deepcopy(before)
+        after['files'][name] = '9dd790e51ddebd04e5fa9e5f79bb718d5bd2975f6ceb96b9fd83308247d4f8c0'
+        with tempfile.TemporaryDirectory() as folder:
+            upstream = Path(folder)
+            record = fixture_record(upstream, before)
+            self.assertEqual(build.native_record_issues(record, after, upstream), [])
+
+            changed = copy.deepcopy(after)
+            changed['files'][name] = 'a' * 64
+            self.assertTrue(any('input_mismatch:inputs.files.' + name in issue
+                                for issue in build.native_record_issues(record, changed, upstream)))
+            changed = copy.deepcopy(after)
+            changed['revision'] = 'f' * 40
+            self.assertTrue(any('input_mismatch:inputs.revision' in issue
+                                for issue in build.native_record_issues(record, changed, upstream)))
+            record['key'] = build.native_key(after)
+            (upstream / 'app/Madeira/libswresample.a').write_bytes(b'changed output')
+            issues = build.native_record_issues(record, after, upstream)
+            self.assertTrue(any(issue.startswith('key_mismatch') for issue in issues))
+            self.assertTrue(any(issue.startswith('changed_output:app/Madeira/libswresample.a') for issue in issues))
+
     def test_console_pin_edits_keep_local_native_checkpoint_and_own_inputs_invalidate_it(self):
         with source_fixture() as (root, upstream):
             manifest = root / 'UPSTREAM-SOURCES.json'

@@ -71,6 +71,15 @@ def apply_vertex_outputs(text):
           return;
         ctx.epilogue >> pop_output_reg(reg, mask, assigned_index);
       });'''
+    if '.user = sig.consistentAttributeName(),' in vertex:
+        marker = '        .user = sig.consistentAttributeName(),'
+        if vertex.count(marker) != 1: raise ValueError('Madeira vertex output signature changed')
+        offset = vertex.index(marker)
+        before, after = vertex[:offset], vertex[offset:]
+        call = 'return io.PopulateOutput(reg, mask, ret, assigned_index);'
+        if after.count(call) != 1: raise ValueError('Madeira vertex epilogue changed')
+        return text[:start] + before + after.replace(
+            call, 'return io.PopulateOutputFill(reg, mask, ret, assigned_index, true);') + text[end:]
     if vertex.count(old) != 1: raise ValueError('Madeira vertex output signature changed')
     helper = '''static std::function<IRValue(pvalue)> ir_pop_vertex_output(uint32_t reg, uint32_t mask, uint32_t element) {
   return [=](pvalue ret) {
@@ -93,6 +102,32 @@ def apply_vertex_outputs(text):
     return text[:start] + helper + vertex.replace(old, old.replace('pop_output_reg(', 'ir_pop_vertex_output(')) + text[end:]
 
 
+def apply_vertex_io_header(text):
+    old = 'PopulateOutputFill(uint32_t FromRegister, uint32_t Mask, llvm::Value *StructRet, uint32_t AtElement);'
+    new = old[:-2] + ', bool Sanitize = false);'
+    if text.count(new) == 1: return text
+    if text.count(old) != 1: raise ValueError('Madeira shader IO declaration changed')
+    return text.replace(old, new)
+
+
+def apply_vertex_io(text):
+    old = 'IOHelper::PopulateOutputFill(uint32_t reg, uint32_t mask, llvm::Value *result, uint32_t element) {'
+    if text.count(old) != 1: raise ValueError('Madeira shader IO definition changed')
+    start = text.index(old)
+    end = text.index('\n}', start)
+    body = text[start:end].replace(old, old[:-3] + ', bool sanitize) {')
+    marker = '  return ir.CreateInsertValue(result, value, {element});'
+    if body.count(marker) != 1: raise ValueError('Madeira shader IO result changed')
+    body = body.replace(marker,  '''  if (sanitize && scalar->isFloatTy()) {
+    auto *bits = ir.CreateBitCast(value, types._int4);
+    auto *mask = air.getInt4(0x7f800000, 0x7f800000, 0x7f800000, 0x7f800000);
+    auto *finite = ir.CreateICmpNE(ir.CreateAnd(bits, mask), mask);
+    value = ir.CreateSelect(finite, value, llvm::ConstantAggregateZero::get(value->getType()));
+  }
+''' + marker)
+    return text[:start] + body + text[end:]
+
+
 def apply_metal(text, header):
     fields = {name: 'ret' for name in (
         'MTLCopyAllDevices', 'MTLDevice_newCommandQueue', 'MTLDevice_newSharedEvent',
@@ -109,8 +144,17 @@ def apply_metal(text, header):
         'MTLDevice_newComputePipelineState', 'MTLDevice_newRenderPipelineState',
         'MTLDevice_newRenderPipelineStateVD', 'MTLDevice_newMeshRenderPipelineState',
         'MTLDevice_newGeometryEmulationPipelineState')})
-    observed = set(re.findall(r'static NTSTATUS\n_([\w]+)\(void \*obj\) \{', text))
-    owned = {name for name in observed if '_new' in name and not name.endswith('32')}
+    nightly = 'CREATES(_MTLDevice_newCommandQueue)(void *obj)' in text
+    if nightly:
+        fields.update({name: 'ret' for name in (
+            'MTLCounterSampleBuffer_newTimestampBuffer', 'MTLDevice_newHeap',
+            'MTLHeap_newBuffer', 'MTLHeap_newTexture', 'MTLDevice_newIndirectCommandBuffer',
+            'MadeiraMTLDevice_newResidencySet')})
+        fields.update(MTLDevice_newTileRenderPipelineState='ret_pso',
+                      MTLDevice_newLibraryWithSource='ret_library', MTLDevice_newResidencySet='ret_set')
+    observed = {direct or macro for direct, macro in re.findall(
+        r'static NTSTATUS\n(?:_(\w+)|CREATES\(_(\w+)\))\(void \*obj\) \{', text)}
+    owned = {name for name in observed if '_new' in name and not name.endswith(('32', 'wow64'))}
     if owned != {name for name in fields if '_new' in name}:
         raise ValueError('Madeira Metal owned-object API changed')
     marker = '#include "wmt_remote_client.h"'
@@ -127,13 +171,17 @@ def apply_metal(text, header):
     text = text.replace(marker, '  ir_metal_submit((id<MTLCommandBuffer>)params->handle);\n' + marker)
     for name, field in fields.items():
         marker = 'static NTSTATUS\n_' + name + '(void *obj) {'
-        if text.count(marker) != 1: raise ValueError('Madeira Metal creation changed: ' + name)
-        start = text.index(marker)
+        declaration = marker
+        if nightly and marker not in text:
+            declaration = 'static NTSTATUS\nCREATES(_' + name + ')(void *obj) {'
+        if text.count(declaration) != 1: raise ValueError('Madeira Metal creation changed: ' + name)
+        start = text.index(declaration)
         end = text.index('\n}', start) + 2
         function = text[start:end]
         match = re.search(r'  struct (\w+) \*params = obj;', function)
-        if not match: raise ValueError('Madeira Metal parameter layout changed: ' + name)
-        function = function.replace('_' + name + '(void *obj)', '_ir_original_' + name + '(void *obj)', 1)
+        if not match or not re.search(r'params->' + field + r'\b', function):
+            raise ValueError('Madeira Metal parameter layout changed: ' + name)
+        function = function.replace(declaration, declaration.replace('_' + name, '_ir_original_' + name), 1)
         function += '\n\n' + marker + '\n  struct ' + match[1] + ' *params = obj;\n'
         function += '  NTSTATUS status = _ir_original_' + name + '(obj);\n'
         function += '  if (status == STATUS_SUCCESS && !RM_IS_REMOTE(params->' + field + '))\n'
@@ -142,13 +190,18 @@ def apply_metal(text, header):
         text = text[:start] + function + text[end:]
     start_marker = 'typedef struct {\n  _Atomic(CFRunLoopRef) runloop_ref;'
     end_marker = '\n#else\nstatic NTSTATUS\n_MTLSharedEvent_setWin32EventAtValue(void *obj)'
+    if nightly:
+        start_marker = 'static int\nmadeira_listener_safe(void) {'
     if text.count(start_marker) != 1 or text.count(end_marker) != 1:
         raise ValueError('Madeira shared-event listener API changed')
     start = text.index(start_marker)
     end = text.index(end_marker, start)
     methods = set(re.findall(r'static NTSTATUS\n(_\w+)\(void \*obj\)', text[start:end]))
-    if methods != {'_MTLSharedEvent_setWin32EventAtValue', '_SharedEventListener_start',
-                   '_SharedEventListener_create', '_SharedEventListener_destroy'}:
+    expected = {'_MTLSharedEvent_setWin32EventAtValue', '_SharedEventListener_start',
+                '_SharedEventListener_create', '_SharedEventListener_destroy'}
+    if nightly:
+        expected |= {name + '_legacy' for name in expected}
+    if methods != expected:
         raise ValueError('Madeira shared-event listener API changed')
     text = text[:start] + '#include "' + str(header.with_name('IRWindowsMetalEvents.h')) + '"\n' + text[end:]
     return text
@@ -242,13 +295,24 @@ static bool ir_windows_image_live(size_t offset, size_t size)
     allocator = allocator.replace(old, old + '''
             if (image_request) ir_windows_image_note(off, alloc_size, ios_jit_current_peb(), ir_windows_session_epoch());''')
     text = text[:start] + allocator + text[end:]
+    nightly_wrapper = 'static size_t ios_pool_alloc_range_vm( size_t alloc_size, size_t pool_limit, uint64_t tag )'
+    nightly = nightly_wrapper in text
+    if nightly:
+        text = text.replace(nightly_wrapper, nightly_wrapper[:-2] +
+                            ', const struct ir_windows_image_request *image_request )')
+        call = 'off = ios_pool_alloc_range_tagged( alloc_size, pool_limit, tag );'
+        if text.count(call) != 1: raise ValueError('Madeira virtual-memory allocator changed')
+        text = text.replace(call, call.replace('tag );', 'tag, image_request );'))
+        allocator_call = 'ios_pool_alloc_range_vm'
+    else:
+        allocator_call = 'ios_pool_alloc_range_tagged'
     marker = '/* Default-off overflow for small image copies.'
     if text.count(marker) != 1: raise ValueError('Madeira image allocation entry changed')
     text = text.replace(marker, '''static size_t ios_pool_alloc_image(const void *base, size_t image_size, size_t alloc_size,
                                    size_t limit, size_t delta, size_t trampolines)
 {
     const struct ir_windows_image_request request = {base, image_size, delta, trampolines};
-    return ios_pool_alloc_range_tagged(alloc_size, limit, ios_pool_image_tag(base, image_size, alloc_size), &request);
+    return ''' + allocator_call + '''(alloc_size, limit, ios_pool_image_tag(base, image_size, alloc_size), &request);
 }
 
 ''' + marker)
@@ -258,8 +322,14 @@ static bool ir_windows_image_live(size_t offset, size_t size)
     start = text.index('            /* ios_image_reload_mode:')
     end = text.index('            /* Copy ENTIRE PE image', start)
     image = text[start:end]
-    old = 'ios_pool_alloc_range_tagged(alloc_size, jit_pool_size - ios_jit_tail_reserved, image_tag)'
-    if image.count(old) != 2: raise ValueError('Madeira image allocation calls changed')
+    old = allocator_call + '(alloc_size, jit_pool_size - ios_jit_tail_reserved, image_tag)'
+    if image.count(old) != (3 if nightly else 2): raise ValueError('Madeira image allocation calls changed')
+    if nightly:
+        text = re.sub(r'(ios_pool_alloc_range_vm\( *alloc_size, [^,\n]+, (?:0|tag)) *\)', r'\1, NULL )', text)
+        # Update the positions after adding the argument to other callers.
+        start = text.index('            /* ios_image_reload_mode:')
+        end = text.index('            /* Copy ENTIRE PE image', start)
+        image = text[start:end]
     image = image.replace(old, 'ios_pool_alloc_image(image_base, image_size, alloc_size, jit_pool_size - ios_jit_tail_reserved, data_delta, tramp_prealloc)')
     text = text[:start] + image + text[end:]
     marker = '        /* madeira-bcd: a range in the big-image slot frees the slot'
@@ -302,6 +372,21 @@ def apply_shared_jit(text):
                     __sync_bool_compare_and_swap( &ios_jit_low_reserved, loff + alloc_size, loff );
                     return STATUS_NO_MEMORY;
                 }''')
+    if 'ios_pool_alloc_range_vm(' in text:
+        change('            if (__sync_bool_compare_and_swap( &ios_jit_low_reserved, cur, cur + alloc_size )) break;', '''
+            if (__sync_bool_compare_and_swap( &ios_jit_low_reserved, cur, cur + alloc_size ))
+            {
+                if (!ir_jit_windows_claim((void *)(ios_jit_low_rx_global + cur), alloc_size, false))
+                {
+                    __sync_bool_compare_and_swap( &ios_jit_low_reserved, cur + alloc_size, cur );
+                    off = (size_t)-1;
+                }
+                break;
+            }'''.lstrip('\n'))
+        # This path steals an idle image range for translated code.
+        change('                    for (w = 0; w < nw; w++) f_rw[w] = 0xd503201fu;',
+               '                    if (!ir_jit_windows_claim(f_rx, alloc_size, true)) return STATUS_NO_MEMORY;\n'
+               '                    for (w = 0; w < nw; w++) f_rw[w] = 0xd503201fu;')
     change('            *ret = jit_rx;\n            *size_ptr = alloc_size;', '''            if (!ir_jit_windows_claim(jit_rx, alloc_size, true))
             {
                 ios_pool_tail_unreserve( &ios_jit_tail_reserved, reserve_offset + alloc_size, tail_added,
@@ -592,6 +677,9 @@ void ir_windows_reclaim_completed( void )
             '(__atomic_load_n( &ios_tid_dead[tid >> 3], __ATOMIC_RELAXED ) >> (tid & 7)) & 1',
     }
     for old, new in changes.items():
+        nightly = new.replace(' (1u <<', ' (unsigned char)(1u <<').replace(' ~(1u <<', ' (unsigned char)~(1u <<')
+        if text.count(nightly) == 1 and old not in text:
+            continue  # Nightly already performs the atomic update.
         if text.count(old) != 1: raise ValueError('Madeira reservation thread identity changed')
         text = text.replace(old, new)
     text = '#include <stdbool.h>\n#include <stdint.h>\nextern uint64_t ir_windows_session_epoch(void);\n' + text + '''
@@ -648,7 +736,8 @@ def apply_fex_arm64ec(text):
 '''
     if text.count(marker) != 1: raise ValueError('Madeira ARM64EC CPU area changed')
     if helper not in text:
-        if text.count('GetCPUArea().ThreadState()') != 13 or text.count('if (!CPUArea.ThreadState())') != 1:
+        callbacks = 15 if 'ProcessTerminating.load(' in text else 13
+        if text.count('GetCPUArea().ThreadState()') != callbacks or text.count('if (!CPUArea.ThreadState())') != 1:
             raise ValueError('Madeira ARM64EC thread-state callbacks changed')
         text = text.replace(marker, helper + marker)
         text = text.replace('GetCPUArea().ThreadState()', 'GetCPUArea().ThreadStateIfPresent()')
@@ -848,6 +937,9 @@ def apply(text, source, header):
         'thread_ios.c': 'pthread_create( &pthread_id, &pthread_attr, (void * (*)(void *))start_thread, teb )',
     }
     call = calls[source]
+    nightly = source == 'thread_ios.c' and '#define nb_threads (*ios_nb_threads_cur())' in text
+    if nightly:
+        call = 'pthread_create( &pthread_id, &attr, (void * (*)(void *))server_init_thread, data )'
     if text.count(call) != 1:
         raise ValueError('Madeira guest thread creation changed: ' + source)
     text = text.replace(call, 'ir_windows_' + call)
@@ -904,8 +996,23 @@ BOOL ios_end_process_thread(void)
             'InterlockedExchangePointer( &prev_teb, NtCurrentTeb() )':
                 'InterlockedExchangePointer( ios_process_previous_teb_ptr(), NtCurrentTeb() )',
         }
+        if nightly:
+            account = changes.pop('static LONG nb_threads = 1;').split('BOOL ios_end_process_thread', 1)[1]
+            count = '#define nb_threads (*ios_nb_threads_cur())\n#endif'
+            changes[count] = count + '\n\nBOOL ios_end_process_thread' + account
+            del changes['    static void *prev_teb;\n']
+            del changes['InterlockedExchangePointer( &prev_teb, NtCurrentTeb() )']
+            # Use Madeira's checked reaping, which verifies the exiting thread identity.
+            start = text.index('    static void *prev_data;', text.index('static DECLSPEC_NORETURN void exit_thread( int status )\n{'))
+            end = text.index('    pthread_exit_wrapper( status );', start)
+            changes.pop('if (InterlockedDecrement( &nb_threads ) <= 0) exit_process( status );')
+            changes[text[start:end]] = '''    extern void ios_ea_reap_exited_thread( struct thread_data *current );
+    pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+    if (ios_end_process_thread()) exit_process( status );
+    ios_ea_reap_exited_thread( get_thread_data() );
+'''
         for old, new in changes.items():
-            if text.count(old) != 1: raise ValueError('Madeira process thread accounting changed')
+            if text.count(old) != 1: raise ValueError('Madeira process thread accounting changed: ' + old.splitlines()[0])
             text = text.replace(old, new)
     return '#include "' + Path(header).as_posix() + '"\n' + text
 
@@ -962,8 +1069,16 @@ TEB **ios_process_previous_teb_ptr(void)
     if (!ios_end_process_thread()) abort_thread( status );
     if (ios_peb_is_dead( ios_jit_current_peb() )) exit( status );''',
     }
+    if '#define IOS_PROC_SLOT_CLAIMED ((void *)1)' in text:
+        changes = {old: new for old, new in changes.items() if ('dead_peb' in old or old.startswith('void process_exit_wrapper'))}
+        changes.update({
+            '    ios_jit_reclaim_process( a.peb );': '''    { extern void ios_client_procs_release(void *); ios_client_procs_release(a.peb); }
+    ios_jit_reclaim_process( a.peb );''',
+            '    ios_wow_window_release( a.peb );': '''    ios_wow_window_release( a.peb );
+    { extern void ios_proc_ident_release(void *); ios_proc_ident_release(a.peb); }''',
+        })
     for old, new in changes.items():
-        if text.count(old) != 1: raise ValueError('Madeira process teardown changed')
+        if text.count(old) != 1: raise ValueError('Madeira process teardown changed: ' + old.splitlines()[0])
         text = text.replace(old, new)
     return text
 

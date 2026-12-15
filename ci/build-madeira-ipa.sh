@@ -16,9 +16,7 @@ source .build/madeira-build-tools.env
 if [ -e .git ]; then
   git submodule update --init vendor/Madeira vendor/SameBoy vendor/PPSSPP
   python3 ci/build-ppsspp-native.py --initialize
-  git -C vendor/Madeira submodule update --init FEX wine dxmt madeira-dock
-  git -C vendor/Madeira/FEX submodule update --init External/fmt External/range-v3 External/rpmalloc External/unordered_dense External/vixl External/xxhash Source/Common/cpp-optparse
-  git -C vendor/Madeira/dxmt submodule update --init --recursive
+  python3 ci/madeira_archive.py
 fi
 python3 ci/madeira-frontend.py toolchains
 python3 ci/madeira-frontend.py native

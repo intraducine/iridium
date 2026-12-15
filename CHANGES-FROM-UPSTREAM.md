@@ -603,3 +603,28 @@ uses the Atlas Switch catalog for exact-name matching when no ID is available.
 Only artwork metadata and images are fetched.
 Review builds carry MeloNX's upstream notices. See [Licensing](LICENSING.md)
 for the source and notice requirements for distribution.
+
+## Madeira Nightly 0.2.181 review
+
+The review build uses Madeira revision `9a05b631580f709cce57e03f6bfd3e784e5a1f9d`.
+The matching public source ZIP supplies FEX, Wine, DXMT and Madeira Dock.
+The Mac build uses the recipes from that same Git revision. The ZIP contains
+the applied FEX and Dock patches and records the component revisions.
+Native compilation and source collection use the same FreeType 2.15.0 pin.
+The GnuTLS symbol generator writes to the build directory so it preserves
+the tracked table and the native source audit. The Windows target selector
+keeps the D3D12 source note as metadata. It uses Madeira’s pinned x64 copies
+for DLLs Wine 11.22 restricts to i386, and checks their original bytes.
+The ARM64EC DXMT link uses the MinGW indirect-call helper and a private copy
+of the Wine CRT archive without its duplicate helper.
+The iOS Zink build reads the compiler’s target byte order when the generated
+lexer enables strict POSIX headers.
+KosmicKrisp builds from Mesa 26.3.1 so its patch stack matches its source.
+Mesa D3D12 retains its 26.2.4 source.
+The app build compiles and verifies Madeira’s OpenAL Soft 1.24.3 overlay
+for ARM64EC and i386, and includes its notices and corresponding source.
+
+Iridium adapts the Nightly Wine and FEX thread lifecycle and shared JIT pool
+paths. The DXMT adapter tracks owned Metal objects, keeps listener cleanup, and
+clears invalid float lanes in vertex outputs. The cursor ABI now includes the
+upstream reader field. This integration uses the manual unsigned review build.

@@ -6,6 +6,7 @@ from pathlib import Path
 import plistlib
 import shutil
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -83,7 +84,14 @@ class NightlyTests(unittest.TestCase):
             path = Path(command[command.index("--input") + 1])
             record["assets"].append({"name": path.name, "digest": "sha256:" + NIGHTLY.file_digest(path), "state": "uploaded"})
 
-        with patch.object(NIGHTLY, "api", side_effect=call_api), patch.object(NIGHTLY.subprocess, "run", side_effect=run) as cli:
+        with patch.object(NIGHTLY.shutil, "disk_usage", return_value=SimpleNamespace(free=20 * 1024**3)), \
+             patch.object(NIGHTLY, "api") as api:
+            with self.assertRaisesRegex(ValueError, "Insufficient free space"):
+                NIGHTLY.release(feed, root, self.env)
+        api.assert_not_called()
+        with patch.object(NIGHTLY.shutil, "disk_usage", return_value=SimpleNamespace(free=21 * 1024**3)), \
+             patch.object(NIGHTLY, "api", side_effect=call_api), \
+             patch.object(NIGHTLY.subprocess, "run", side_effect=run) as cli:
             NIGHTLY.release(feed, root, self.env)
         self.assertEqual(len(record["assets"]), 5)
         self.assertEqual(cli.call_count, 5)
