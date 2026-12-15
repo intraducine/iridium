@@ -85,7 +85,7 @@ class NativeReuseTests(unittest.TestCase):
         before = fixture_inputs()
         before['files'][name] = '5c635caa38f1b7201c7da6bf1ce77ad00bd7c8e0fc3bb60fc39bb2293a1710e8'
         after = copy.deepcopy(before)
-        after['files'][name] = '197332a0297d45d7db4e96b469fe8f752f6b3d0d90a08d36b5484838961f7a0b'
+        after['files'][name] = '9dd790e51ddebd04e5fa9e5f79bb718d5bd2975f6ceb96b9fd83308247d4f8c0'
         with tempfile.TemporaryDirectory() as folder:
             upstream = Path(folder)
             record = fixture_record(upstream, before)

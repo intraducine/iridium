@@ -229,19 +229,31 @@ class RuntimeComponentTests(unittest.TestCase):
             def git(*args): return subprocess.check_output(['git', '-C', str(original), *args], text=True).strip()
             git('init', '-q'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid')
             (original / 'unit.c').write_text('upstream source\n'); git('add', '.'); git('commit', '-qm', 'fixture')
+            zip_revision = 'b' * 40
+            (original / '.gitmodules').write_text('[submodule "wine"]\n'
+                '\tpath = wine\n\turl = https://fixture.invalid/zip-only.git\n')
+            git('add', '.gitmodules')
+            git('update-index', '--add', '--cacheinfo', f'160000,{zip_revision},wine')
+            git('commit', '-qm', 'archive-backed component')
             revision = git('rev-parse', 'HEAD')
             upstream = root / 'vendor/Madeira'; upstream.mkdir(parents=True)
+            (upstream / 'wine').mkdir()
+            (upstream / 'wine/configure').write_text('packed Wine source')
             file = upstream / 'unit.c'; file.write_text('replacement source\n')
             (upstream / 'iridium-runtime-sources.json').write_text(json.dumps({'gitSources': []}))
-            (root / 'SOURCE-REVISIONS.json').write_text(json.dumps({'vendor/Madeira': revision}))
+            (root / 'SOURCE-REVISIONS.json').write_text(json.dumps({'vendor/Madeira': revision, 'vendor/Madeira/wine': zip_revision}))
             (root / 'UPSTREAM-SOURCES.json').write_text(json.dumps({'frontend_runtime': {
-                'upstream': 'https://fixture.invalid/source.git', 'revision': revision}}))
+                'upstream': 'https://fixture.invalid/source.git', 'revision': revision,
+                'dependencies': {'wine': zip_revision}}}))
             run = subprocess.run
             def local_fetch(args, **kwargs):
                 if 'fetch' in args:
                     args = [str(original) if p == 'https://fixture.invalid/source.git' else p for p in args]
                 return run(args, **kwargs)
-            with patch.object(components.subprocess, 'run', side_effect=local_fetch):
-                components.prepare_source_metadata(upstream)
+            with patch.object(madeira_windows_recipes.subprocess, 'run', side_effect=local_fetch), \
+                 patch.object(madeira_windows_recipes.madeira_archive, 'required', return_value=True):
+                madeira_windows_recipes.prepare_source_metadata(upstream)
             self.assertEqual(file.read_text(), 'replacement source\n')
+            self.assertEqual((upstream / 'wine/configure').read_text(), 'packed Wine source')
+            self.assertFalse((upstream / 'wine/.git').exists())
             self.assertEqual(subprocess.check_output(['git', '-C', str(upstream), 'rev-parse', 'HEAD'], text=True).strip(), revision)

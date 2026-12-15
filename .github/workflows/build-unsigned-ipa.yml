@@ -46,11 +46,11 @@ jobs:
       - name: Verify requested commit before building
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
-          RELEASE_BUILD: ${{ inputs.release_build || inputs.nightly }}
+          STABLE_RELEASE: ${{ inputs.release_build && !inputs.nightly }}
         run: |
           python3 ci/dispatch-build.py --check
-          if [ "$RELEASE_BUILD" = true ]; then
-            echo "This Madeira Nightly integration is available as an unsigned review IPA."
+          if [ "$STABLE_RELEASE" = true ]; then
+            echo "Stable release builds are unavailable for this Madeira integration."
             exit 1
           fi
       - name: Verify Nightly branch

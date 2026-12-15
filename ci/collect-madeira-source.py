@@ -132,6 +132,33 @@ def snapshot(repo, destination, revisions, *, source_root=None, madeira_outputs=
                  madeira_outputs=madeira_outputs)
 
 
+def snapshot_madeira_zip_sources(stage, revisions):
+    """Collect build inputs that are present in the ZIP but lack Git worktrees."""
+    upstream = build.UPSTREAM
+    if not madeira_archive.required(upstream):
+        return
+    # collect() has already checked these files against the pinned ZIP and its
+    # managed adapters. Copy only that inventory, excluding all build outputs.
+    files, source_revisions = madeira_archive.file_modes(upstream)
+    prefix = upstream.relative_to(ROOT)
+    for name, revision in source_revisions.items():
+        label = (prefix / name).as_posix()
+        if label in revisions and revisions[label] != revision:
+            raise ValueError('Conflicting Madeira source revision: ' + label)
+    for name, mode in files.items():
+        source = upstream / name
+        target = stage / prefix / name
+        if not target.resolve().is_relative_to(stage.resolve()) or any(
+                part.is_symlink() for part in (target, *target.parents)
+                if part.is_relative_to(stage)):
+            raise ValueError('Madeira ZIP source destination escapes staging: ' + name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with source.open('rb') as original, target.open('xb') as output:
+            shutil.copyfileobj(original, output)
+        target.chmod(int(mode, 8) & 0o777)
+    revisions.update({(prefix / name).as_posix(): revision for name, revision in source_revisions.items()})
+
+
 def snapshot_freetype(destination, revisions, *, source_root=None):
     repo = build.UPSTREAM / 'research/freetype'
     # Restored native archives skip the compiler step that normally clones this source.
@@ -281,6 +308,7 @@ def collect(app, output, maps):
         stage = Path(folder) / 'iridium'
         revisions = {}
         snapshot(ROOT, stage, revisions, madeira_outputs=madeira_outputs)
+        snapshot_madeira_zip_sources(stage, revisions)
         freetype = build.UPSTREAM / 'research/freetype'
         snapshot_freetype(stage / freetype.relative_to(ROOT), revisions, source_root=stage)
         # Locked published inputs are shared with local builds, not local signing files.

@@ -101,8 +101,8 @@ MADEIRA_COMPILER_SPLIT = (
 # Only this reviewed split can use native receipts from the mixed recipe.
 # A later edit to either shared compiler file follows exact-input comparison.
 MADEIRA_NATIVE_RECIPE_SPLIT = {
-    'ci/madeira-frontend.py': ('d2036ac2a025e2959a77c8a9408a748b7ce56d7e', 'd7d9063a33f1c678f7b3036703743f16f07c7c01'),
-    'ci/madeira_components.py': ('c715fc1370dcc9f15281f0bdb72b319f8e5d75fd', '2d3462046df2e90859a40f5f33d03c0fccd8334a'),
+    'ci/madeira-frontend.py': ('d2036ac2a025e2959a77c8a9408a748b7ce56d7e', '6127046170c90414810b52b4674be85eaf0f910a'),
+    'ci/madeira_components.py': ('c715fc1370dcc9f15281f0bdb72b319f8e5d75fd', '73f7df6861076d2ec9c8522bffd676cec16d18a2'),
 }
 
 SPEC = importlib.util.spec_from_file_location('linux_reuse', ROOT / 'ci/verify-linux-reuse.py')

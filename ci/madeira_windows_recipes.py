@@ -1,5 +1,6 @@
 """Build the Windows and optional graphics recipes for pinned Madeira sources."""
 import inspect
+import json
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,48 @@ import tempfile
 
 import madeira_archive
 from madeira_components import NIGHTLY_ARM64EC_X64_DLLS
+
+
+def prepare_source_metadata(upstream):
+    """Restore recipe Git metadata after source archive extraction, without checking out files."""
+    root = upstream.parents[1]
+    if (root / '.git').exists(): return
+    revisions = json.loads((root / 'SOURCE-REVISIONS.json').read_text())
+    pins = json.loads((root / 'UPSTREAM-SOURCES.json').read_text())['frontend_runtime']
+    sources = [(upstream, pins['upstream'], pins['revision'])]
+    inventory = json.loads((upstream / 'iridium-runtime-sources.json').read_text())
+    for item in inventory.get('gitSources', []):
+        name = item['path']
+        path = root / name
+        if not path.resolve().is_relative_to(upstream.resolve()) or revisions.get(name) != item['revision']:
+            raise ValueError('Invalid graphics source metadata: ' + name)
+        sources.append((path, item['url'], item['revision']))
+    def metadata(repo, url, revision):
+        if (repo / '.git').exists(): return
+        if not repo.is_dir() or not re.fullmatch('[0-9a-f]{40}', revision) or not url.startswith('https://'):
+            raise ValueError('Invalid runtime source checkout: ' + str(repo))
+        subprocess.run(['git', '-C', str(repo), 'init', '-q'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'fetch', '--depth', '1', url, revision], check=True)
+        # Mixed reset changes only the index and HEAD. Replacement source files stay intact.
+        subprocess.run(['git', '-C', str(repo), 'reset', '--mixed', revision], check=True, stdout=subprocess.DEVNULL)
+    while sources:
+        repo, url, revision = sources.pop(0)
+        metadata(repo, url, revision)
+        config = repo / '.gitmodules'
+        if not config.is_file(): continue
+        rows = subprocess.check_output(['git', 'config', '-f', str(config), '--get-regexp', r'^submodule\..*\.path$'], text=True)
+        for row in rows.splitlines():
+            key, path = row.split(' ', 1)
+            child = repo / path
+            name = child.relative_to(root).as_posix()
+            if name not in revisions:
+                continue
+            # The packaged ZIP trees already contain their pinned source and
+            # patches. Their original Git commits may not be fetchable.
+            if repo == upstream and madeira_archive.required(upstream) and path in pins['dependencies']:
+                continue
+            url = subprocess.check_output(['git', 'config', '-f', str(config), '--get', key.removesuffix('.path') + '.url'], text=True).strip()
+            sources.append((child, url, revisions[name]))
 
 
 def strip_pe_symbols(data, objcopy):

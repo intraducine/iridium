@@ -7,6 +7,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 from test_manual_build import load
 
 source = load('madeira_source_tests', 'collect-madeira-source.py')
@@ -180,6 +181,42 @@ class MadeiraSourceTests(unittest.TestCase):
                         source.snapshot(repo, destination, revisions, source_root=stage)
                     self.assertEqual(revisions, {})
                     self.assertEqual(sentinel.read_bytes(), b'preserve outside source\n')
+
+    def test_source_package_includes_only_audited_zip_dependency_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            upstream = root / 'vendor/Madeira'
+            wine = upstream / 'wine'
+            wine.mkdir(parents=True)
+            original = wine / 'configure'
+            original.write_bytes(b'configure source')
+            original.chmod(0o755)
+            (wine / 'build.out').write_bytes(b'local build output')
+            revision, wine_revision = 'a' * 40, 'b' * 40
+            pins = {'revision': revision, 'dependencies': {'wine': wine_revision}}
+            zip_path = root / 'upstream.zip'
+            with ZipFile(zip_path, 'w') as archive:
+                archive.writestr('SOURCE-INFO.txt', f'commit {revision}\n   {wine_revision} wine (fixture)\n')
+                archive.write(original, 'Madeira/wine/configure')
+            stage = root / 'stage'
+            revisions = {'vendor/Madeira': revision}
+            with patch.object(source, 'ROOT', root), patch.object(source.build, 'UPSTREAM', upstream), \
+                 patch.object(source.madeira_archive, 'SOURCE', pins), \
+                 patch.object(source.madeira_archive, 'required', return_value=True), \
+                 patch.object(source.madeira_archive, 'verified_path', return_value=zip_path):
+                source.madeira_archive.verify_sources(upstream)
+                source.snapshot_madeira_zip_sources(stage, revisions)
+                self.assertEqual(revisions['vendor/Madeira/wine'], wine_revision)
+                exported = stage / 'vendor/Madeira/wine/configure'
+                self.assertEqual(exported.read_bytes(), original.read_bytes())
+                self.assertEqual(exported.stat().st_mode & 0o777, 0o755)
+                self.assertFalse(exported.with_name('build.out').exists())
+
+                elsewhere = root / 'linked-stage'
+                (elsewhere / 'vendor').mkdir(parents=True)
+                (elsewhere / 'vendor/Madeira').symlink_to(upstream, target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, 'escapes staging'):
+                    source.snapshot_madeira_zip_sources(elsewhere, revisions)
 
     def test_supplemental_freetype_uses_supplied_source_root(self):
         with tempfile.TemporaryDirectory() as folder:

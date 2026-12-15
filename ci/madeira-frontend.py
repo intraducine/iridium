@@ -594,7 +594,7 @@ def native_record_issues(saved, inputs, upstream):
         # Compare a legacy receipt against its original digest and complete key.
         if (prior, current) == (
                 '5c635caa38f1b7201c7da6bf1ce77ad00bd7c8e0fc3bb60fc39bb2293a1710e8',
-                '197332a0297d45d7db4e96b469fe8f752f6b3d0d90a08d36b5484838961f7a0b'):
+                '9dd790e51ddebd04e5fa9e5f79bb718d5bd2975f6ceb96b9fd83308247d4f8c0'):
             inputs = dict(inputs, files={**inputs['files'], name: prior})
     if saved.get('key') != native_key(inputs):
         issues.append('key_mismatch saved=' + repr(saved.get('key')) + ' current=' + native_key(inputs))

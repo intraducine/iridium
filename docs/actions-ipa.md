@@ -135,6 +135,8 @@ generators, notices, and revision/component manifests. It supports builds withou
 pre-existing Git metadata. The Windows recipes fetch pinned public Git metadata
 when needed and retain the supplied source files. Xcode, Apple SDKs, network
 access for that metadata, and host toolchains remain external prerequisites.
+Madeira Nightly archives include the pinned ZIP dependencies and their applied
+patches. Rebuilds use these trees without fetching their original Git commits.
 Pairing Cargo dependencies use a relative vendored-source configuration.
 
 ## Replace native libraries

@@ -4,7 +4,6 @@ import importlib.util
 import inspect
 import json
 import os
-import re
 from pathlib import Path
 import shutil
 import shlex
@@ -91,43 +90,6 @@ def unsigned_digest(path):
         return hashlib.sha256(copy.read_bytes()).hexdigest()
 
 
-def prepare_source_metadata(upstream):
-    """Restore recipe Git metadata after source archive extraction, without checking out files."""
-    root = upstream.parents[1]
-    if (root / '.git').exists(): return
-    revisions = json.loads((root / 'SOURCE-REVISIONS.json').read_text())
-    pins = json.loads((root / 'UPSTREAM-SOURCES.json').read_text())['frontend_runtime']
-    sources = [(upstream, pins['upstream'], pins['revision'])]
-    inventory = json.loads((upstream / 'iridium-runtime-sources.json').read_text())
-    for item in inventory.get('gitSources', []):
-        name = item['path']
-        path = root / name
-        if not path.resolve().is_relative_to(upstream.resolve()) or revisions.get(name) != item['revision']:
-            raise ValueError('Invalid graphics source metadata: ' + name)
-        sources.append((path, item['url'], item['revision']))
-    def metadata(repo, url, revision):
-        if (repo / '.git').exists(): return
-        if not repo.is_dir() or not re.fullmatch('[0-9a-f]{40}', revision) or not url.startswith('https://'):
-            raise ValueError('Invalid runtime source checkout: ' + str(repo))
-        subprocess.run(['git', '-C', str(repo), 'init', '-q'], check=True)
-        subprocess.run(['git', '-C', str(repo), 'fetch', '--depth', '1', url, revision], check=True)
-        # Mixed reset changes only the index and HEAD. Replacement source files stay intact.
-        subprocess.run(['git', '-C', str(repo), 'reset', '--mixed', revision], check=True, stdout=subprocess.DEVNULL)
-    while sources:
-        repo, url, revision = sources.pop(0)
-        metadata(repo, url, revision)
-        config = repo / '.gitmodules'
-        if not config.is_file(): continue
-        rows = subprocess.check_output(['git', 'config', '-f', str(config), '--get-regexp', r'^submodule\..*\.path$'], text=True)
-        for row in rows.splitlines():
-            key, path = row.split(' ', 1)
-            child = repo / path
-            name = child.relative_to(root).as_posix()
-            if name not in revisions: continue
-            url = subprocess.check_output(['git', 'config', '-f', str(config), '--get', key.removesuffix('.path') + '.url'], text=True).strip()
-            sources.append((child, url, revisions[name]))
-
-
 def build_dock(upstream):
     if not madeira_archive.required(upstream):
         subprocess.run(['bash', 'build/madeira-dock/build.sh', '--check'], cwd=upstream, check=True)
@@ -145,7 +107,7 @@ def build_dock(upstream):
 
 
 def build(upstream, sdk):
-    from madeira_windows_recipes import build_recipe, trim_windows_symbols
+    from madeira_windows_recipes import build_recipe, prepare_source_metadata, trim_windows_symbols
 
     prepare_source_metadata(upstream)
     module = contract(upstream)
